@@ -7,10 +7,17 @@ import { readJson, readJsonIf, shortHash } from "./util/core.ts";
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-export type Reasoning = "none" | "minimal" | "low" | "medium" | "high";
+export type Reasoning = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+/** Bare `claude-*` ids go to the Anthropic API (ANTHROPIC_API_KEY); every other id goes to OpenRouter. */
+export const isAnthropicModel = (model: string): boolean => /^claude-/.test(model);
+/** Which API keys this config needs: the LLM roles decide; the decider (always OpenRouter) is optional. */
+export function keysFor(cfg: Config): { anthropic: boolean; openrouter: boolean } {
+	const llm = [cfg.models.planner, cfg.models.director, cfg.models.judge];
+	return { anthropic: llm.some(isAnthropicModel), openrouter: llm.some((m) => !isAnthropicModel(m)) };
+}
 export type Config = {
 	budget_usd: number;
-	models: { planner: string; planner_reasoning: Reasoning; director: string; director_reasoning: Reasoning; judge: string; decider: string };
+	models: { planner: string; planner_reasoning: Reasoning; director: string; director_reasoning: Reasoning; judge: string; judge_reasoning?: Reasoning; friction_reasoning?: Reasoning; decider: string };
 	browser: { viewport: [number, number]; dpr: number; fps: number; display: "auto" | "headless" | "headed" | "xvfb"; seed: number; epoch?: number };
 	play: {
 		max_game_s: number;

@@ -65,6 +65,13 @@ One OpenRouter key. Defaults (`config/default.json`, all overridable):
 
 Typical cost: **$0.25–0.6 per playable** (budget cap per session, default $2, enforced before every call).
 
+**Claude models.** A bare `claude-*` model id (for example `claude-sonnet-5-5`) is called on the Anthropic API with
+`ANTHROPIC_API_KEY`; every other id, and always the decider, goes to OpenRouter. Set the ids and the reasoning levels
+(`planner_reasoning`, `director_reasoning`, `judge_reasoning`, `friction_reasoning`: `low` to `max`, mapped to Claude's
+effort) in `config/local.json`. Claude takes images, not video, so the director and the judge get the video as still
+frames with their times (2 per second, at most 120 per video, 360 px wide) and no audio. The cost figures above are
+for the defaults; a Claude model at high effort costs more per call.
+
 ---
 
 ## Key decisions (and why)

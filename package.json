@@ -4,8 +4,12 @@
   "private": true,
   "description": "Playable simulation agent: loads any HTML5 playable, learns and plays it like a person under a virtual clock, records it at 30 fps with game audio, cuts a 20 s 9:16 highlight, flags friction and scores itself. Orchestrated with Pi Durable.",
   "type": "module",
-  "engines": { "node": ">=22.19.0" },
-  "bin": { "playable-agent": "src/cli.ts" },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "bin": {
+    "playable-agent": "src/cli.ts"
+  },
   "scripts": {
     "setup": "node src/cli.ts setup",
     "doctor": "node src/cli.ts doctor",
@@ -16,6 +20,7 @@
     "test": "node --test test/*.test.ts && cd py && .venv/bin/python -m unittest tests.test_track tests.test_impacts tests.test_audio tests.test_assets -v"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.17.0",
     "@earendil-works/chord": "^1.6.0",
     "@earendil-works/pi-ai": "^1.6.0",
     "@earendil-works/pi-durable": "^1.6.0"

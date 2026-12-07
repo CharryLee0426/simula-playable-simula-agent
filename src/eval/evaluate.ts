@@ -138,7 +138,7 @@ export async function judge(path: string, game: unknown): Promise<Judge> {
 	const { cfg, ledger } = sc();
 	const keys = ["core_loop_clarity", "features", "human_play", "action", "hook", "polish", "would_run"] as const;
 	const r = await chatJson<Judge>({
-		model: cfg.models.judge, reasoning: "low", system: JUDGE_SYSTEM, ledger, phase: "eval", kind: "judge", estimateUsd: 0.03, maxTokens: 4000, temperature: 0.1,
+		model: cfg.models.judge, reasoning: cfg.models.judge_reasoning ?? "low", system: JUDGE_SYSTEM, ledger, phase: "eval", kind: "judge", estimateUsd: 0.03, maxTokens: 4000, temperature: 0.1,
 		parts: [{ text: `The game, as described by the agent that played it: ${JSON.stringify(game)}` }, { video: await judgeProxy(path) }],
 		validate: (v) => keys.filter((k) => typeof v?.[k] !== "number" || v[k] < 1 || v[k] > 10).map((k) => `${k} must be a number 1-10`),
 	});
@@ -151,7 +151,7 @@ export async function judge(path: string, game: unknown): Promise<Judge> {
 export async function pairwise(a: string, b: string): Promise<"A" | "B" | "tie"> {
 	const { cfg, ledger } = sc();
 	const r = await chatJson<{ winner: string; reason: string }>({
-		model: cfg.models.judge, reasoning: "low", ledger, phase: "eval", kind: "judge", estimateUsd: 0.04, temperature: 0,
+		model: cfg.models.judge, reasoning: cfg.models.judge_reasoning ?? "low", ledger, phase: "eval", kind: "judge", estimateUsd: 0.04, temperature: 0,
 		system: "You compare two highlight videos of the same mobile game made for an ad. Pick the one you would run: clearer core loop, more action, more features shown, more natural human play, better hook and pacing. Reply with JSON {\"winner\": \"A\"|\"B\"|\"tie\", \"reason\": \"one sentence\"}.",
 		parts: [{ text: "Video A:" }, { video: await judgeProxy(a) }, { text: "Video B:" }, { video: await judgeProxy(b) }],
 		validate: (v) => (["A", "B", "tie"].includes(v?.winner) ? [] : ['winner must be "A", "B" or "tie"']),

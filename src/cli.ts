@@ -5,7 +5,7 @@
 //   ./run doctor | setup | report --session <dir>
 import { copyFileSync, cpSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { loadConfig, loadDotEnv, newSessionId, ROOT, sessionPaths, type Config } from "./config.ts";
+import { keysFor, loadConfig, loadDotEnv, newSessionId, ROOT, sessionPaths, type Config } from "./config.ts";
 import { ctx, openHarness, SessionTask, type SessionOutput } from "./durable/session.ts";
 import { writeReport } from "./report/html.ts";
 import { loadState, makeSessionContext, saveState, setSession, type SessionState } from "./runtime.ts";
@@ -207,7 +207,10 @@ async function main(): Promise<void> {
 		case "run": {
 			const playable = (f.playable as string) ?? f._.find((x) => x.endsWith(".html"));
 			if (!playable) throw new Error("usage: ./run --playable ./game.html --out highlight.mp4");
-			if (!process.env.OPENROUTER_API_KEY) throw new Error("OPENROUTER_API_KEY missing: put it in .env (see .env.example) or run ./run setup");
+			const need = keysFor(loadConfig(dotted));
+			for (const k of [...(need.anthropic ? ["ANTHROPIC_API_KEY"] : []), ...(need.openrouter ? ["OPENROUTER_API_KEY"] : [])]) {
+				if (!process.env[k]) throw new Error(`${k} missing: put it in .env (see .env.example) or run ./run setup`);
+			}
 			const r = await runSession(playable, { session: f.session as string | undefined, out: f.out as string | undefined, dotted, redo: f.redo as string | undefined });
 			if (f.export) await exportDeliverable(r.dir, resolve(String(f.export)));
 			break;

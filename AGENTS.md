@@ -12,7 +12,7 @@ Follow these rules throughout:
 
 - **Ask before installing system packages.** Show the exact command first. Project dependencies (`npm ci`, `./run setup`) need no extra approval.
 - **Ask before any paid run.** `./run doctor` and `npm test` are free. Anything that plays a game spends the user's OpenRouter credit.
-- **Never ask for the API key in chat**, and never print, log, or commit `.env`. The user puts the key in `.env` themselves.
+- **Never ask for an API key in chat**, and never print, log, or commit `.env`. The user puts the keys in `.env` themselves.
 - **Do not overwrite `deliverables/`.** It is tracked in git. Write new output under `runs/`, which is ignored.
 
 ### 1. Put the right ffmpeg on PATH
@@ -55,7 +55,7 @@ npm ci --no-fund --no-audit
 ./run setup </dev/null
 ```
 
-`./run setup` creates `py/.venv` and installs Chromium, then runs the doctor. **If no key is set yet, it exits non-zero with only `OPENROUTER_API_KEY` marked as failed. That is expected.** Any other failure needs fixing. `npm ci` may warn about unapproved install scripts; no action is needed.
+`./run setup` creates `py/.venv` and installs Chromium, then runs the doctor. **If no key is set yet, it exits non-zero with only the missing key marked as failed (`OPENROUTER_API_KEY`, or `ANTHROPIC_API_KEY` when `config/local.json` selects Claude models). That is expected.** Any other failure needs fixing. `npm ci` may warn about unapproved install scripts; no action is needed.
 
 On Linux, if Chromium reports missing shared libraries, ask before running:
 
@@ -63,7 +63,7 @@ On Linux, if Chromium reports missing shared libraries, ask before running:
 sudo py/.venv/bin/python -m playwright install-deps chromium
 ```
 
-### 4. Add the OpenRouter key
+### 4. Add the API keys
 
 Create the file if it does not exist:
 
@@ -80,6 +80,8 @@ printf 'Authorization: Bearer %s\n' "$OPENROUTER_API_KEY" | curl -s -o /dev/null
 ```
 
 `200` means the key is valid. For anything else, stop and ask the user to open `.env` and set `OPENROUTER_API_KEY` to a key from <https://openrouter.ai/keys>. Repeat the check when they confirm.
+
+If `config/local.json` sets a bare `claude-*` model id (for example `claude-sonnet-5-5`) for the planner, director or judge, those roles call the Anthropic API and `.env` also needs `ANTHROPIC_API_KEY`, from <https://platform.claude.com/settings/keys>. `./run doctor` checks that key and each Claude model id without spending anything. OpenRouter then serves only the decider.
 
 ### 5. Verify
 

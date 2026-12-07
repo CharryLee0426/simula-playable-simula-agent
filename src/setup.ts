@@ -2,7 +2,8 @@
 import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { loadConfig, loadDotEnv, ROOT } from "./config.ts";
+import Anthropic from "@anthropic-ai/sdk";
+import { isAnthropicModel, keysFor, loadConfig, loadDotEnv, ROOT } from "./config.ts";
 import { log, run } from "./util/core.ts";
 
 const ENV = join(ROOT, ".env");
@@ -42,21 +43,29 @@ export async function setup(): Promise<void> {
 		if (r.code !== 0) throw new Error(`playwright install failed: ${r.stderr.slice(-400)}`);
 		log.ok("chromium installed");
 	}
-	log.head("4/4 OpenRouter key (.env, never committed)");
+	log.head("4/4 API keys (.env, never committed)");
 	loadDotEnv();
-	if (process.env.OPENROUTER_API_KEY) log.ok("OPENROUTER_API_KEY is set");
-	else if (process.stdin.isTTY) {
-		const rl = createInterface({ input: process.stdin, output: process.stdout });
-		const k = (await rl.question("OpenRouter API key (https://openrouter.ai/keys): ")).trim();
-		rl.close();
-		if (k) {
-			const prev = existsSync(ENV) ? readFileSync(ENV, "utf8") : "";
-			writeFileSync(ENV, `${prev.replace(/^OPENROUTER_API_KEY=.*$/m, "").trim()}\nOPENROUTER_API_KEY=${k}\n`.trimStart());
-			chmodSync(ENV, 0o600);
-			process.env.OPENROUTER_API_KEY = k;
-			log.ok("saved to .env");
-		}
-	} else log.warn("set OPENROUTER_API_KEY in .env (see .env.example)");
+	const need = keysFor(loadConfig());
+	// The decider always runs on OpenRouter, so that key is asked for even when every LLM role is a Claude model.
+	const keys = [
+		...(need.anthropic ? [{ name: "ANTHROPIC_API_KEY", label: "Anthropic API key (https://platform.claude.com/settings/keys)" }] : []),
+		{ name: "OPENROUTER_API_KEY", label: "OpenRouter API key (https://openrouter.ai/keys)" },
+	];
+	for (const { name, label } of keys) {
+		if (process.env[name]) log.ok(`${name} is set`);
+		else if (process.stdin.isTTY) {
+			const rl = createInterface({ input: process.stdin, output: process.stdout });
+			const k = (await rl.question(`${label}: `)).trim();
+			rl.close();
+			if (k) {
+				const prev = existsSync(ENV) ? readFileSync(ENV, "utf8") : "";
+				writeFileSync(ENV, `${prev.replace(new RegExp(`^${name}=.*$`, "m"), "").trim()}\n${name}=${k}\n`.trimStart());
+				chmodSync(ENV, 0o600);
+				process.env[name] = k;
+				log.ok("saved to .env");
+			}
+		} else log.warn(`set ${name} in .env (see .env.example)`);
+	}
 	await doctor();
 }
 
@@ -76,14 +85,36 @@ export async function doctor(): Promise<void> {
 		check(r.code === 0, "python packages (playwright, numpy, pillow)", "./run setup");
 	}
 	if (process.platform === "linux" && !process.env.DISPLAY) check(!!(await have("Xvfb", ["-help"])) || true, `display: ${(await have("which", ["Xvfb"])) ? "Xvfb available (headed Chrome with Mesa llvmpipe, ~3x faster WebGL)" : "no Xvfb: headless SwiftShader (slower)"}`);
+	const roles = ["planner", "director", "judge"] as const;
+	const need = keysFor(cfg);
+	if (need.anthropic) {
+		check(!!process.env.ANTHROPIC_API_KEY, "ANTHROPIC_API_KEY", "put it in .env");
+		if (process.env.ANTHROPIC_API_KEY) {
+			const client = new Anthropic({ maxRetries: 1, timeout: 20_000 });
+			for (const k of roles.filter((r) => isAnthropicModel(cfg.models[r]))) {
+				try {
+					await client.models.retrieve(cfg.models[k]);
+					check(true, `model ${k}: ${cfg.models[k]} (Anthropic)`);
+				} catch (e) {
+					if (e instanceof Anthropic.AuthenticationError) check(false, `model ${k}: ${cfg.models[k]} (Anthropic rejected the key)`, "check ANTHROPIC_API_KEY in .env");
+					else if (e instanceof Anthropic.NotFoundError) check(false, `model ${k}: ${cfg.models[k]} (not found on the Anthropic API)`, "pick another id in config/local.json");
+					else check(false, `model ${k}: ${cfg.models[k]} (${String(e).slice(0, 120)})`, "check network / proxy (set NODE_USE_ENV_PROXY=1 behind a proxy)");
+				}
+			}
+		}
+	}
 	const key = process.env.OPENROUTER_API_KEY;
-	check(!!key, "OPENROUTER_API_KEY", "put it in .env");
+	// With every LLM role on Claude, OpenRouter only serves the decider, which is optional.
+	if (need.openrouter) check(!!key, "OPENROUTER_API_KEY", "put it in .env");
+	else if (!key) log.warn("OPENROUTER_API_KEY is not set: no decider, the agent falls back to pixel heuristics");
 	if (key) {
 		try {
-			const r = await fetch("https://openrouter.ai/api/v1/models", { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(20_000) });
-			const j: any = await r.json();
-			const ids = new Set((j.data ?? []).map((m: any) => m.id));
-			for (const k of ["planner", "director", "judge"] as const) check(ids.has(cfg.models[k]), `model ${k}: ${cfg.models[k]}`, "pick another id in config/local.json");
+			if (need.openrouter) {
+				const r = await fetch("https://openrouter.ai/api/v1/models", { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(20_000) });
+				const j: any = await r.json();
+				const ids = new Set((j.data ?? []).map((m: any) => m.id));
+				for (const k of roles.filter((r) => !isAnthropicModel(cfg.models[r]))) check(ids.has(cfg.models[k]), `model ${k}: ${cfg.models[k]}`, "pick another id in config/local.json");
+			}
 			const d = await fetch("https://openrouter.ai/api/alpha/decisions", { method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify({ model: cfg.models.decider, state: ["ping"], questions: { ok: { type: "noul", instructions: "This text says ping." } } }), signal: AbortSignal.timeout(20_000) });
 			check(d.ok, `decider: ${cfg.models.decider}`, "the decider is optional: the agent falls back to pixel heuristics");
 		} catch (e) {
