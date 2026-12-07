@@ -531,6 +531,7 @@ export async function playSession(playable: string): Promise<SessionSummary> {
 		const apEnv: AutopilotEnv = {
 			w, hz, rng: new Rng(`${cfg.browser.seed}|autopilot`), fps, vw, vh, mouse: inputMode === "mouse", dir: paths.dir, history, actionsPath: paths.actions,
 			failModes: study?.brief.probe?.fail_modes ?? [],
+			keys: study?.brief.probe?.keys,
 			glance: async (path) => {
 				const g = await decide({ model: cfg.models.decider, ledger, phase: "play", state: ["Current screen of a fast real-time mobile game (portrait phone):", { image: path }],
 					questions: { interrupted: { type: "noul", instructions: "Normal play is interrupted: a crash, game over, popup, menu, level-complete or end screen is showing." } } });
@@ -655,6 +656,7 @@ export async function playSession(playable: string): Promise<SessionSummary> {
 							try {
 								policy = compilePolicy(study.brief.autopilot!.code, policySeed);
 								apEnv.failModes = study.brief.probe?.fail_modes ?? [];
+								apEnv.keys = study.brief.probe?.keys;
 								note += `. The autopilot was rewritten after this: ${rv.diagnosis.slice(0, 220)}`;
 							} catch (e) { note += `. A rewrite of the autopilot failed to compile (${errMsg(e).slice(0, 120)})`; }
 						}

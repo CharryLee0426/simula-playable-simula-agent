@@ -101,6 +101,17 @@ test("hudOf finds mode, lives, score and level by name; incidentsOf reports lost
 	assert.deepEqual(incidentsOf({ lives: 2 }, { lives: 3 }, []), []);
 });
 
+test("with the study's keys, lives come only from the field it named (not an enemy's hp)", () => {
+	const v = { mode: "assault", n: 160, hp: 106, coins: 40 };
+	assert.equal(hudOf(v).lives, 106, "without keys, hp is guessed to be lives");
+	assert.deepEqual(hudOf(v, { mode: "mode", lives: null, score: "coins", level: null }), { mode: "assault", lives: undefined, score: 40, level: undefined });
+	assert.equal(hudOf(v, { mode: "mode" }).lives, undefined, "lives are never guessed once the study declared keys");
+	assert.equal(hudOf({ state: "play", ships: 2, fortHp: 9 }, { mode: "state", lives: "ships" }).lives, 2);
+	assert.deepEqual(probeShape({ anchor: "update(dt);", expr: "{}", keys: { lives: "ships", mode: null } }), []);
+	assert.ok(probeShape({ anchor: "update(dt);", expr: "{}", keys: { health: "hp" } }).some((e) => e.includes("roles")));
+	assert.ok(probeShape({ anchor: "update(dt);", expr: "{}", keys: { lives: 3 } }).some((e) => e.includes("field name or null")));
+});
+
 const brief: GameBrief = {
 	title: "Rock Run", genre: "dodger", summary: "Dodge rocks.", controls: "Swipe left/right anywhere.", flow: "title → play → over → end card",
 	rules: ["3 lives"], hazards: ["red rocks fall"], features: ["shield"], strategy: ["stay central"], realtime: true,

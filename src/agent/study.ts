@@ -20,13 +20,13 @@ import type { Ledger } from "../ledger.ts";
 import { chatJson } from "../llm.ts";
 import type { Trace } from "../trace.ts";
 import { errMsg, writeJson } from "../util/core.ts";
-import { compilePolicy, normalizeAction, type Incident, type Segment } from "./autopilot.ts";
+import { compilePolicy, normalizeAction, type HudKeys, type Incident, type Segment } from "./autopilot.ts";
 import { prepareSource } from "./source.ts";
 
 /** Bump when the probe/autopilot contract changes: cached studies of an older version are not reused. */
-export const STUDY_VERSION = 1;
+export const STUDY_VERSION = 2;
 
-export type Probe = { anchor: string; expr: string; fail_modes?: string[]; starts_later?: boolean };
+export type Probe = { anchor: string; expr: string; fail_modes?: string[]; keys?: HudKeys; starts_later?: boolean };
 export type AutopilotSpec = { code: string; covers?: string };
 export type GameBrief = {
 	title: string; genre: string; summary: string; controls: string; flow: string;
@@ -88,7 +88,7 @@ Reply with one JSON object:
 "realtime" is true when success needs reactions or timing within about a second: dodging, running, steering, catching, aiming at moving things, tapping when a moving thing lines up. It is false for turn-based play (puzzles, merges, idle/clicker taps, aiming at still targets).
 
 "probe" lets the player read the game's TRUE state every frame. It is installed as a conditional breakpoint:
- {"anchor": "...", "expr": "...", "fail_modes": ["..."]}
+ {"anchor": "...", "expr": "...", "fail_modes": ["..."], "keys": {"mode": "mode", "lives": "lives", "score": "score", "level": null}}
  - "anchor": an exact substring of the source (copied character for character, whitespace included) that occurs exactly once and lies at a statement that runs once per animation frame on EVERY screen (title, tutorial, play, game over): usually the first statement inside the main loop / frame / update function, before any early return.
  - "expr": a JavaScript expression evaluated at that statement, in its scope (that function's locals and the closure variables around it are visible, and globals). It returns a small JSON-serializable object (under 3 KB):
    * "mode": the game's own state / screen name (a string),
@@ -97,6 +97,7 @@ Reply with one JSON object:
    * "marks": up to 8 key things with their position ON SCREEN, [{"label": "player", "at": [y, x]}, ...] in 0-1000 of the viewport, computed with the game's own transform from its coordinates to the screen (canvas buffer size and CSS rect, scale, offset, camera / projection). They are drawn on a screenshot to check your mapping.
    No side effects: no calls that change state, draw, play sounds or use Math.random.
  - "fail_modes": the values of "mode" that mean the run failed (crash, game over, retry screen); [] if none.
+ - "keys": the names of the fields in expr's object that hold the game mode, the PLAYER's own lives / hearts / health ("lives"), the score and the level; null for a role the game does not have. "lives" must be a number that only goes down when the player loses something (a hit, a crash, a lost life): never an enemy's or a target's health, and never a count that falls during normal good play (a squad spent on a fortress, ammo, a timer). A drop in it ends the autopilot's run so it can be rewritten; if there is no such number, use null and let "fail_modes" mark failure.
  Give null only if no per-frame code can be anchored to.
 
 "autopilot" (required when "realtime" is true and there is a probe, otherwise null) is the controller an expert runs in their head, as code:
@@ -123,6 +124,13 @@ export function probeShape(p: unknown): string[] {
 	if (!str(o.anchor, 4)) e.push('probe.anchor must be an exact, unique substring of the source (at least a few characters)');
 	if (!str(o.expr, 2)) e.push("probe.expr must be a JavaScript expression");
 	if (o.fail_modes !== undefined && !strList(o.fail_modes)) e.push("probe.fail_modes must be a list of strings");
+	if (o.keys !== undefined) {
+		if (!o.keys || typeof o.keys !== "object" || Array.isArray(o.keys)) e.push('probe.keys must be an object like {"mode": "mode", "lives": null, ...}');
+		else for (const [k, v] of Object.entries(o.keys)) {
+			if (!["mode", "lives", "score", "level"].includes(k)) e.push(`probe.keys.${k}: the roles are mode, lives, score and level`);
+			else if (v !== null && typeof v !== "string") e.push(`probe.keys.${k} must be a field name or null`);
+		}
+	}
 	return e;
 }
 
@@ -162,6 +170,8 @@ export async function tryProbe(w: BrowserWorker, p: Probe): Promise<{ problems: 
 	if (last.err) return { problems: [`probe.expr failed at the anchor: ${last.err}.${/is not defined/.test(last.err) ? NOT_DEFINED_HINT : ""}`] };
 	const value = JSON.parse(last.j!);
 	if (!value || typeof value !== "object" || Array.isArray(value)) return { problems: ["probe.expr must return an object"] };
+	const missing = Object.entries(p.keys ?? {}).filter(([, k]) => typeof k === "string" && !(k in value));
+	if (missing.length) return { problems: missing.map(([r, k]) => `probe.keys.${r} names "${k}", which is not a field of the probe's value (its fields: ${Object.keys(value).join(", ")})`) };
 	return { problems: [], json: last.j, value, info };
 }
 

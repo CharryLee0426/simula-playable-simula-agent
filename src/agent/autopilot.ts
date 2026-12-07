@@ -75,15 +75,28 @@ export function normalizeAction(out: unknown): { a: ApAction; why?: string; erro
 }
 
 /** The HUD values every probe is asked for, found by name: the game's mode, lives, score and level. */
-export function hudOf(v: unknown): { mode?: string; lives?: number; score?: number; level?: number } {
+/** Which fields of the probe's value hold the game mode, the player's own lives (a drop is a loss), the score and the
+ *  level, as the study declared them; null for a role the game does not have. */
+export type HudKeys = { mode?: string | null; lives?: string | null; score?: string | null; level?: string | null };
+
+/** The HUD in a probe value. With the study's `keys` the roles are read from the fields it named; without them (an
+ *  older study) they are guessed from field names. Lives are never guessed when keys exist: a falling number that is
+ *  not the player's (an enemy's health, a squad draining into a fortress) must not count as a loss. */
+export function hudOf(v: unknown, declared?: HudKeys): { mode?: string; lives?: number; score?: number; level?: number } {
 	if (!v || typeof v !== "object" || Array.isArray(v)) return {};
 	const top = v as Record<string, unknown>;
 	const o: Record<string, unknown> = top.hud && typeof top.hud === "object" && !Array.isArray(top.hud) ? { ...(top.hud as Record<string, unknown>), ...top } : top;
 	const keys = Object.keys(o);
 	const find = (names: string[]) => { for (const n of names) { const k = keys.find((x) => x.toLowerCase() === n); if (k) return o[k]; } return undefined; };
+	const role = (r: keyof HudKeys, guess: string[]) => {
+		const k = declared?.[r];
+		if (typeof k === "string") return o[k];
+		if (k === null || (r === "lives" && declared)) return undefined;
+		return find(guess);
+	};
 	const num = (x: unknown) => (typeof x === "number" && Number.isFinite(x) ? x : undefined);
-	const mode = find(["mode", "state", "screen", "scene", "phase"]);
-	return { mode: typeof mode === "string" ? mode : undefined, lives: num(find(["lives", "life", "hearts", "hp", "health", "ships"])), score: num(find(["score", "points"])), level: num(find(["level", "wave", "stage", "round"])) };
+	const mode = role("mode", ["mode", "state", "screen", "scene", "phase"]);
+	return { mode: typeof mode === "string" ? mode : undefined, lives: num(role("lives", ["lives", "life", "hearts", "hp", "health", "ships"])), score: num(role("score", ["score", "points"])), level: num(role("level", ["level", "wave", "stage", "round"])) };
 }
 
 /** What went wrong between two HUD readings: a life lost, or the game entering one of its fail modes. */
@@ -152,6 +165,8 @@ export type AutopilotEnv = {
 	history: ActionRecord[];
 	actionsPath: string;
 	failModes: string[];
+	/** The study's map of the probe's HUD fields (see hudOf). */
+	keys?: HudKeys;
 	/** P(normal play is interrupted) for a full screenshot, from the decider; undefined when it is unavailable. */
 	glance?: (path: string) => Promise<number | undefined>;
 	/** A finger the controller kept on the screen when its segment ran out of time with the game still in play: the
@@ -191,9 +206,16 @@ export async function runAutopilot(env: AutopilotEnv, policy: Policy, durationMs
 	const L = Math.max(1, Math.round(latencyMs / dt));
 	const states = new Map<number, string>(); // probe JSON by game frame
 	let latestF = -1, lastErr = "", errStreak = 0;
+	// the last frame at which the game's state changed: a screen that goes still while the state keeps changing (a
+	// thin slab sliding over a static tower) is not a frozen game
+	let changedF = -1;
 	const ingest = (recs: ProbeRecord[]) => {
 		for (const r of recs) {
-			if (r.j !== undefined) { states.set(r.f, r.j); if (r.f > latestF) latestF = r.f; errStreak = 0; } else if (r.err) { lastErr = r.err; errStreak++; }
+			if (r.j !== undefined) {
+				if (r.f > latestF) { if (latestF < 0 || states.get(latestF) !== r.j) changedF = r.f; latestF = r.f; }
+				states.set(r.f, r.j);
+				errStreak = 0;
+			} else if (r.err) { lastErr = r.err; errStreak++; }
 		}
 		if (states.size > 400) for (const k of [...states.keys()].sort((a, b) => a - b).slice(0, states.size - 300)) states.delete(k);
 	};
@@ -209,7 +231,7 @@ export async function runAutopilot(env: AutopilotEnv, policy: Policy, durationMs
 		if (!best) for (const [k, v] of states) if (!best || k < best[0]) best = [k, v];
 		return best;
 	};
-	const hud0 = hudOf(latestF >= 0 ? JSON.parse(states.get(latestF)!) : null);
+	const hud0 = hudOf(latestF >= 0 ? JSON.parse(states.get(latestF)!) : null, env.keys);
 	let prevHud = hud0, hud1 = hud0;
 	let sawMode = false, modeAtStart: unknown;
 	const counts: Record<string, number> = {};
@@ -262,7 +284,7 @@ export async function runAutopilot(env: AutopilotEnv, policy: Policy, durationMs
 		const seen = at(latest[0] - L)!;
 		const before = at(seen[0] - 1);
 		// ---- what the game says happened (on the true, newest state)
-		const cur = hudOf(JSON.parse(latest[1]));
+		const cur = hudOf(JSON.parse(latest[1]), env.keys);
 		if (!sawMode) { sawMode = true; modeAtStart = cur.mode; }
 		for (const what of incidentsOf(prevHud, cur, env.failModes)) {
 			incidents.push({ f: latest[0], t: latest[0] / fps, what, window: recent.slice(-80) });
@@ -344,7 +366,7 @@ export async function runAutopilot(env: AutopilotEnv, policy: Policy, durationMs
 		if (frame >= nextFreezeCheck) {
 			nextFreezeCheck = frame + 15;
 			const imp = await w.call<{ impacts: { kind: string; f: number }[] }>("impacts", {});
-			if (imp.impacts.some((x) => x.kind === "freeze" && x.f > startF) && frame - lastActF > fps) { ended = "the screen froze (a popup or a stopped game?)"; break; }
+			if (imp.impacts.some((x) => x.kind === "freeze" && x.f > startF) && frame - lastActF > fps && frame - changedF >= 10) { ended = "the screen froze (a popup or a stopped game?)"; break; }
 		}
 		if (env.glance && frame >= nextGlance) {
 			nextGlance = frame + 2 * fps;
