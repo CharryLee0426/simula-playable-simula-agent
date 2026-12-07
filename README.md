@@ -283,14 +283,32 @@ All runs: default config except a 70 s session cap for Boom Castle (the ablation
 | ablation | Comet Dodge, planner only (`play.reflex_actions=false`) | precise drags to exact x positions, one decision per screenshot | 56 s, 21 inputs; first ship lost at 28 s, retry → end card | **86.4** | 84.4 · 88.8 | 71.3 / 68.3 | 2/2 |
 | calibration | Word Hunt, *random player* | random taps/drags with machine timing, no model | 46 s | **54.4** | 28.3 · 86.4 | 48.8 / 50.9 | — |
 
-**Reading the code first (decision 10), first measurement.** Comet Dodge, play phase only, seed 7, Claude Sonnet 5.5
-planner: the study read the game's 71 KB script, wrote a probe on its per-frame `update(rdt)` and a drag controller,
-and the planner handed play to the autopilot in five 10 s segments. It flew the whole 50 s timeline (single rocks,
-comet walls, zig-zags, splitting rocks, double walls, meteor shower, storm) **without losing a ship** (score 6480,
-"WELL FLOWN!", end card at 57.8 s), with no rewrite needed. With reflexes the same game lost its first ship at 20 s,
-and with the planner alone at 28 s (rows above). Cost: $1.15 for the study (at `xhigh` effort, one attempt cut off
-by the output limit; the default is now `high` with room for the whole answer), $0.07 for the planner. The other
-real-time games (Neon Lanes, Sky Stack, Blob Brigade) have not been measured with it yet.
+**Reading the code first (decision 10) on the four real-time games.** Play phase only, seed 7, Claude Sonnet 5.5
+planner, fresh studies (no cache). Every game was played to its end card by the autopilot the study wrote:
+
+| playable | before (rows above / last round) | reading the code first | autopilot | human timing | cost (study + planner) |
+| --- | --- | --- | --- | --- | --- |
+| Comet Dodge (hold/drag dodger) | first ship lost at 20 s | whole 50 s timeline, **no ship lost**, score 6480 | 50 s, 0 rewrites | one held finger per segment¹ | $1.15² + $0.07 |
+| Neon Lanes (3-lane runner) | crashed at 13 s, game over at 17.7 s, 64 coins | whole timeline, **no crash, no revive**, 317 coins | 41 s, 0 rewrites | 0.946, min gap 167 ms | $0.21 + $0.06 |
+| Sky Stack (timing stacker) | 7 floors, missed twice | **won: all 20 floors** | 30 s, 0 rewrites | 0.97, min gap 167 ms | $0.17 + $0.04 |
+| Blob Brigade (crowd runner) | — (not in the last round's table) | **won, 3 of 3 stars**: squad 6 → 166, fortress smashed | 32 s, 1 rewrite³ | 2 inputs (one 32 s hold) | $0.36 + $0.04 |
+
+¹ That run lifted and re-pressed the finger between segments on the same frame (4 gaps of 0 ms): the finger now stays
+down across segments. ² At `xhigh` effort with one attempt cut off by the output limit; the default is now `high`,
+which is where the other three studies' $0.17–0.36 come from. ³ A false alarm: the probe's `hp` was the enemy
+fortress's, and smashing it read as lost lives; studies now declare which field is the player's lives (`probe.keys`).
+Two other fixes came from these runs: the autopilot's freeze check now also needs the game's state to stop changing
+(Sky Stack's sliding slab over a still tower read as a frozen screen), and the editor may cut inside long steering
+holds at a calm moment.
+
+A second Neon Lanes session through the whole pipeline (fresh study, $1.42 in all) shows the rewrite loop at work:
+the new controller crashed once at 27 s, the study read the 80 perceived states before the crash and found the cause
+("no lookahead over wall rows: it chased coins into lane 0 when the only free lane was two moves away"), the planner
+took the revive, and the rewritten controller finished the run (274 coins, end card at 49.4 s). Scored by the same
+Claude Sonnet judge as the previous round, the highlight went from 69.1 (judge 46.1, human play 4/10) to **74.7**
+(judge 57.7, human play 5.5/10), and beat the first-20 s baseline 2/2 head to head. The judge's remaining complaints
+are about the edit (jump cuts where the coin counter leaps, ~2 s on the revive popup) and that short taps leave the
+finger on screen only briefly.
 
 What the numbers say:
 
@@ -308,7 +326,9 @@ What the numbers say:
   (Sky Stack: tap when the slab is aligned) and *fast reflexes* (Neon Lanes: dodge in time). Both come from the
   decide → react → watch cadence being slower than the game's events. The judge still rates those highlights well (a
   crash and a retry make good drama), which is itself a limitation worth knowing: the judge scores the video, not the
-  player's competence — so for these games I compare *play* (survival, inputs) directly.
+  player's competence — so for these games I compare *play* (survival, inputs) directly. Reading the game's code first
+  (decision 10) closes both: Sky Stack is won (20 floors) and Neon Lanes runs its whole timeline without a crash
+  (table above).
 - **Reflex policies (decision 9) fix much of the fast-game problem — where the game is really fast.** On Neon Lanes,
   without reflexes the agent made 6 inputs and crashed at 11 s and 20 s; across three reflex runs it made 17–19 inputs,
   executed the jumps the game teaches, picked up coins, and first crashed at 13–16 s. The "anything new?" hand-back
@@ -390,7 +410,15 @@ picks the story, code enforces the rules.
   hand-set heuristic weights. In production both get calibrated on human review decisions and online CTR/IPM.
 - **The decider is a classifier, not a planner.** Its "did that work" check is less reliable in games where the
   whole screen moves all the time (scrolling 3D); the pixel-change fallback is weaker there too.
-- **Reflexes are still limited by perception.** The player-following zone fixed "is the danger in *my* lane?", and
+- **The code study reads what it can.** A game bundled with its engine (Boom Castle ships 1.25 MB of script) is cut
+  to the 240k characters that look most like game logic, so a rule in an omitted part can be missed; obfuscated or
+  WebAssembly game logic would leave only the brief's general reading. A probe needs one statement that runs every
+  frame; a game driven only by timers or events gets a brief but no autopilot, and plays with reflexes. The autopilot
+  perceives late and acts with a human hand, but its probe can include things a player would have to look for (an
+  obstacle at the far end of the screen is "seen" as soon as it is in the probe): it plays like an expert who knows
+  the game, which is the point, and the human-timing check still applies. Four real-time games is a small sample;
+  the next step is the full round with studies cached.
+- **Reflexes (the fallback without an autopilot) are still limited by perception.** The player-following zone fixed "is the danger in *my* lane?", and
   learned walls fix repeated moves into an edge, but the decider still picks the wrong *first* direction near a wall
   sometimes, and the tracker can lose lock under heavy particle effects (it then holds the last position). Zone depth
   is now learned from hits, but a game that ends after two crashes gives it one lesson at most, so its effect on
