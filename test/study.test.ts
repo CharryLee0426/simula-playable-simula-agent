@@ -140,3 +140,87 @@ test("the planner may hand play to the autopilot only when there is one, and onl
 	assert.ok(validatePlan({ ...base, actions: [ap, { type: "tap", point: [1, 1] }] } as any, 0, { autopilot: true }).some((e) => e.includes("only action")));
 	assert.ok(validatePlan({ ...base, actions: [{ ...ap, duration_ms: 99999 }] } as any, 0, { autopilot: true }).some((e) => e.includes("1000-20000")));
 });
+
+// A stand-in for the browser worker: a game whose state is one probe record per frame, and a log of the input ops.
+class FakeWorker {
+	frame = 100;
+	ship = 180;
+	lives = 3;
+	loseLifeAt = Infinity;
+	finger: number | null = null;
+	inputs: { f: number; type: string; x?: number }[] = [];
+	records: { f: number; j: string }[] = [];
+	private tick() {
+		this.frame++;
+		if (this.frame === this.loseLifeAt) this.lives--;
+		this.records.push({ f: this.frame, j: JSON.stringify({ mode: "play", lives: this.lives, ship: this.ship, f: this.frame }) });
+	}
+	res() { return { frame: this.frame, now: (this.frame * 1000) / 30, recorded: this.frame }; }
+	async probeRead(since = 0) { return { latest: this.records.at(-1) ?? null, log: this.records.filter((r) => r.f >= since), frame: this.frame }; }
+	async step(n: number) { for (let i = 0; i < n; i++) this.tick(); return this.res(); }
+	async ops(list: any[]) {
+		for (const o of list) {
+			if (o.op === "step") { for (let i = 0; i < o.frames; i++) this.tick(); continue; }
+			this.inputs.push({ f: this.frame, type: o.type, x: o.x });
+			if (o.type === "start") this.finger = o.x;
+			else if (o.type === "move" && this.finger !== null) { this.ship += o.x - this.finger; this.finger = o.x; }
+			else if (o.type === "end") this.finger = null;
+		}
+		return this.res();
+	}
+	async call(method: string) { if (method === "impacts") return { impacts: [] }; throw new Error(method); }
+	async peek() { return { path: "" }; }
+}
+
+async function apEnv(w: FakeWorker) {
+	const { Humanizer, PERSONAS } = await import("../src/agent/humanize.ts");
+	const { Rng } = await import("../src/util/core.ts");
+	const { mkdtempSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const dir = mkdtempSync(`${tmpdir()}/ap-`);
+	return { w: w as any, hz: new Humanizer(PERSONAS.casual_competent!, 7, 30, [360, 640]), rng: new Rng("t"), fps: 30, vw: 360, vh: 640, mouse: false, dir, history: [] as any[], actionsPath: `${dir}/actions.jsonl`, failModes: ["over"] };
+}
+
+test("the autopilot keeps a steering finger down from one segment to the next, and lifts it on an incident", async () => {
+	const { runAutopilot, releaseHand } = await import("../src/agent/autopilot.ts");
+	const w = new FakeWorker();
+	const env: any = await apEnv(w);
+	// steer the ship toward x=100 and x=260 in turns, from a finger that started on it
+	const policy = compilePolicy(`function decide(s, api) { const goal = Math.floor(api.t / 1.5) % 2 ? 260 : 100;
+		if (!api.finger) return { touch: [800, s.ship / 360 * 1000], why: "grab" };
+		return { touch: [800, api.finger[1] + (goal - s.ship) / 360 * 1000], why: "steer" }; }`, 1);
+	const s1 = await runAutopilot(env, policy, 2000, 1, 210);
+	assert.equal(s1.ended, "duration");
+	assert.ok(env.hand, "the finger is still down");
+	assert.match(s1.summary, /finger is still down/);
+	assert.equal(env.history.length, 0, "the touch is logged when it ends");
+	w.loseLifeAt = w.frame + 50;
+	const s2 = await runAutopilot(env, policy, 5000, 2, 210, { stopOnIncident: true });
+	assert.match(s2.ended, /^incident: lives 3 → 2/);
+	assert.equal(env.hand, undefined, "an incident lifts the finger");
+	assert.equal(w.inputs.filter((x) => x.type === "start").length, 1, "one press for both segments");
+	assert.equal(w.inputs.filter((x) => x.type === "end").length, 1);
+	assert.equal(env.history.length, 1);
+	const rec = env.history[0];
+	assert.equal(rec.kind, "drag");
+	assert.ok(rec.f0 < s1.t1 * 30 && rec.f1 > s1.t1 * 30, "one touch spans the two segments");
+	assert.deepEqual([rec.touches[0].phase, rec.touches.at(-1).phase], ["start", "end"]);
+	// the controller saw the game one reaction time late: the last state it acted on is older than the lost life
+	const inc = s2.incidents[0]!;
+	assert.ok(inc.window.at(-1)!.f <= inc.f - 6, `saw f${inc.window.at(-1)!.f}, life lost at f${inc.f}`);
+	assert.equal(await releaseHand(env, 3), false, "nothing left to lift");
+});
+
+test("autopilot taps are paced like a person's, also across segments", async () => {
+	const { runAutopilot } = await import("../src/agent/autopilot.ts");
+	const { humanTiming } = await import("../src/eval/evaluate.ts");
+	const w = new FakeWorker();
+	const env: any = await apEnv(w);
+	const policy = compilePolicy(`function decide() { return { tap: [500, 500], why: "spam" }; }`, 1);
+	await runAutopilot(env, policy, 1500, 1, 210);
+	await runAutopilot(env, policy, 1500, 2, 210);
+	const taps = env.history.length;
+	assert.ok(taps >= 6 && taps <= 14, `${taps} taps in 3 s`);
+	const ht = humanTiming(env.history);
+	assert.equal(ht.robotic, 0, `gaps under 150 ms: ${JSON.stringify(ht)}`);
+});

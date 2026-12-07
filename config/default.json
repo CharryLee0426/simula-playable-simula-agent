@@ -6,6 +6,7 @@
     "planner_reasoning": "low",
     "director": "google/gemini-4-hydrogen",
     "director_reasoning": "medium",
+    "study_reasoning": "high",
     "judge": "google/gemini-4-hydrogen",
     "decider": "perplexity/pplx-decider-v1.3:free"
   },

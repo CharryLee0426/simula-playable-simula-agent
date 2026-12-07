@@ -15,7 +15,7 @@ import { ROOT } from "../config.ts";
 import { appendJsonl, errMsg, Rng, run, writeJson } from "../util/core.ts";
 import { Humanizer, PERSONAS, type Gesture, type Performed, type Pt } from "./humanize.ts";
 import { applyDepth, depthLesson, depthStep, type CheckLog, type Fire } from "./zone.ts";
-import { compilePolicy, runAutopilot, type AutopilotEnv, type Policy } from "./autopilot.ts";
+import { compilePolicy, releaseHand, runAutopilot, type AutopilotEnv, type Policy } from "./autopilot.ts";
 import { briefText, reviseAutopilot, saveStudyCache, studyGame, type Study } from "./study.ts";
 
 export type PlanAction = {
@@ -609,6 +609,7 @@ export async function playSession(playable: string): Promise<SessionSummary> {
 			const deciderEnd = orec.phase === "end_card" && (orec.phase_p ?? 0) > 0.7;
 			const ctaEvent = obs.summary.events.some((e) => e.kind === "cta");
 			if (plan.phase === "end_card" || (deciderEnd && plan.phase !== "gameplay" && plan.phase !== "tutorial") || ctaEvent) {
+				if (await releaseHand(apEnv, turn)) actionsDone++;
 				endCardAt ??= t;
 				const hold = cfg.play.end_card_hold_s - (t - endCardAt);
 				if (hold > 0) await w.step(hz.framesFor(hold * 1000));
@@ -663,6 +664,8 @@ export async function playSession(playable: string): Promise<SessionSummary> {
 					intents.push(`autopilot (${seg.summary})`);
 					continue;
 				}
+				// anything but more autopilot: first lift a finger the autopilot left down
+				if (await releaseHand(apEnv, turn)) actionsDone++;
 				if (a.type === "react") {
 					const rr = await runReflex(a, turn, dom, inputMode);
 					actionsDone += rr.fired;
@@ -715,6 +718,7 @@ export async function playSession(playable: string): Promise<SessionSummary> {
 		}
 
 		// Never end on a cut-off action: a short tail of whatever is on screen.
+		if (await releaseHand(apEnv, plannerCalls)) actionsDone++;
 		await w.step(Math.round(fps * 0.6));
 		const closed = await w.close();
 		const frames: number = closed.frames ?? 0;

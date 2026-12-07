@@ -17,7 +17,7 @@ export function keysFor(cfg: Config): { anthropic: boolean; openrouter: boolean 
 }
 export type Config = {
 	budget_usd: number;
-	/** study_reasoning: effort for the code study (default: planner_reasoning); the study uses the planner model. */
+	/** study_reasoning: effort for the code study and its rewrites (default.json: high; falls back to planner_reasoning). The study uses the planner model. */
 	models: { planner: string; planner_reasoning: Reasoning; study_reasoning?: Reasoning; director: string; director_reasoning: Reasoning; judge: string; judge_reasoning?: Reasoning; friction_reasoning?: Reasoning; decider: string };
 	browser: { viewport: [number, number]; dpr: number; fps: number; display: "auto" | "headless" | "headed" | "xvfb"; seed: number; epoch?: number };
 	play: {

@@ -1,15 +1,16 @@
 # Simula Playable Simulation Agent
 
-Give it any HTML5 playable it has never seen. It loads the game in a phone-sized browser, works out how to play from
-the screen, plays it like a person, records every frame at 30 fps with the game's own audio, cuts a 20-second 9:16
-highlight that sells the game, writes a friction report for first-time players, and scores its own work.
+Give it any HTML5 playable it has never seen. It loads the game in a phone-sized browser, reads the game's code to
+learn how it works, plays it like a person who has (an autopilot it writes for itself handles the real-time parts),
+records every frame at 30 fps with the game's own audio, cuts a 20-second 9:16 highlight that sells the game, writes
+a friction report for first-time players, and scores its own work.
 
 ```bash
 ./run --playable ./game.html --out highlight.mp4
 ```
 
-No per-game code, rules or coordinates: everything game-specific is discovered at run time from pixels, the DOM (when
-there is one) and the input events the game listens to.
+No per-game code, rules or coordinates: everything game-specific is discovered at run time from the game's own
+source, pixels, the DOM (when there is one) and the input events the game listens to.
 
 > 中文简介见 [README.zh-CN.md](README.zh-CN.md).
 
@@ -35,8 +36,10 @@ decision by decision), plus the logs. Results: [Results](#results).
  └───────────────────────────────▲─────────────────────────────────────────┬──────────────────────────────┘
                JSON lines: step / touch / observe                          │ screenshots, DOM, listeners
  ┌───────────────────────────────┴───── agent (TypeScript · Pi Durable) ───▼──────────────────────────────┐
- │ play      observe ─► planner VLM ‖ decider checks ─► validate ─► humanize ─► act ─► watch (loop)       │
- │           fast games: planner writes a reflex policy, decider picks the situation every 0.1 s          │
+ │ play      study: read every script the page ran → brief, state probe, autopilot (cached)               │
+ │           observe ─► planner VLM ‖ decider checks ─► validate ─► humanize ─► act ─► watch (loop)       │
+ │           real-time games: autopilot on the true state, one reaction time late; rewritten after a loss │
+ │           no autopilot: planner writes a reflex policy, decider picks the situation every 0.1 s        │
  │ index     per-0.5 s signals (motion, audio, touches, decider phase + excitement) + director VLM       │
  │           watches the time-stamped session → game model + labelled moments                            │
  │ cut       director writes 3 EDLs (3 editing strategies) → code makes them exact (20.0 s, ≤1.5×,       │
@@ -125,7 +128,7 @@ thirteen; the others had real-time races in their recordings and do not replay e
 **3. See like a player, with generic help.** The main observation is the screenshot. Two generic signals make it
 reliable: for DOM games, interactive elements are drawn as numbered tags (set-of-marks) so the planner can say
 "drag through 2, 3, 4" exactly; and the list of input events the game registered tells the planner whether drags are
-possible. The agent never reads a game's internal variables.
+possible. Before the first turn it has also read the game's code (decision 10), so it knows what it is looking at.
 
 **4. Slow, smart planner + fast, cheap checks.** The planner (VLM) makes the decisions. The decider (a Decisions-API
 model: probabilities, not prose, ~0.3 s, free) runs alongside on the same frozen frame and answers typed questions
@@ -172,6 +175,38 @@ the player's screen position as text. Gestures can follow the player too (`"rela
 that starts on the ship). And walls are learned, not known: a reflex that should move the player sideways but leaves
 a confidently tracked position unchanged hit an edge, so it is suppressed for 1.5 s and the best other action is
 taken instead. The frame each reflex reacted to is kept as evidence in the trace.
+
+**10. Read the code first, then play like someone who has.** Reflexes still play from pixels: a frozen screenshot and
+a cropped frame every 0.1 s show where things *are*, not how fast they move or what the game will do next, and that
+was the ceiling on every fast game (the runner crashed at 17.7 s, the stacker built two floors, the dodger lost all
+its hearts). A playable ships its whole source, so the agent now reads it before playing, as an expert would, and
+uses it three ways:
+
+- **Study.** After boot the worker lists every script the page ran over CDP (inline, `eval`, packed `blob:`
+  modules), and `source.ts` makes them readable: encoded assets, number tables and word lists become placeholders,
+  a library with a licence header becomes a one-line note, and a game bundled with its engine keeps the chunks that
+  look most like game logic within 240k characters. One call to the planner model (code in the cached system prompt)
+  writes a **brief**: controls with the code's own thresholds, the flow to the end card, rules, hazards, features,
+  expert strategy. The planner gets the brief in its system prompt for the whole session.
+- **A state probe.** The study names one statement in the game's per-frame code and an expression to evaluate there
+  (`{ mode: state, lives, ship: {x, y}, comets: [...] }`). The worker sets a CDP *conditional breakpoint* on that
+  line whose condition stores the expression's JSON and returns `false`: closure variables are in scope, the game's
+  source is untouched, and the page never pauses. The probe is tried in the live page before it is accepted
+  (it must fire once per frame and return an object; errors go back to the model), and its screen marks are drawn
+  on a screenshot so the model can check its coordinate mapping. Every planner turn also gets the true state.
+- **An autopilot for real-time play.** For a game that needs reactions the study also writes
+  `decide(s, api, mem)`: a controller that runs every frame in a `node:vm` realm (seeded `Math.random`, 60 ms
+  limit). It sees the state **as a person would**, one reaction time late (the persona's ~210 ms), and acts
+  through the same humanized hand: taps, swipes and holds at least ~150–240 ms apart, or a finger that stays down
+  and steers at human speed with tremor. The planner hands play to it with one action (`autopilot` for 1–20 s); it
+  returns when the time is up, the game leaves play, or it yields (a popup it doesn't cover). When a life is lost
+  or a fail screen appears the segment ends at once and the study **rewrites the controller** from the states that
+  led there (up to 4 rewrites a session), so it learns within one session. Studies are cached per playable and
+  model under `cache/study/`, rewrites included, so the next session starts from the improved controller.
+
+This does not hand the agent superhuman play: it perceives late, its inputs are paced like a person's, and the
+evaluator's human-timing check still applies. What it removes is the guessing: the agent knows the rules, where
+every hazard is and how fast it moves, the way a player who has played the game for an hour does.
 
 How far ahead the zone looks is **learned from getting hit** (`src/agent/zone.ts`). The worker flags two generic
 impact signatures in the recorded frames: a *flash* (a spike of on-screen change with a jump in brightness, how games
@@ -247,6 +282,15 @@ All runs: default config except a 70 s session cap for Boom Castle (the ablation
 | hold-out | Comet Dodge (2D reflex dodger, hold left/right) | hold a side to steer; dodge comet walls, zig-zags, catch stars — with reflex policies | 46 s, 35 inputs; first ship lost at 20 s, retry → end card | **84.3** | 80.8 · 88.5 | 68.5 / 64.1 | 2/2 |
 | ablation | Comet Dodge, planner only (`play.reflex_actions=false`) | precise drags to exact x positions, one decision per screenshot | 56 s, 21 inputs; first ship lost at 28 s, retry → end card | **86.4** | 84.4 · 88.8 | 71.3 / 68.3 | 2/2 |
 | calibration | Word Hunt, *random player* | random taps/drags with machine timing, no model | 46 s | **54.4** | 28.3 · 86.4 | 48.8 / 50.9 | — |
+
+**Reading the code first (decision 10), first measurement.** Comet Dodge, play phase only, seed 7, Claude Sonnet 5.5
+planner: the study read the game's 71 KB script, wrote a probe on its per-frame `update(rdt)` and a drag controller,
+and the planner handed play to the autopilot in five 10 s segments. It flew the whole 50 s timeline (single rocks,
+comet walls, zig-zags, splitting rocks, double walls, meteor shower, storm) **without losing a ship** (score 6480,
+"WELL FLOWN!", end card at 57.8 s), with no rewrite needed. With reflexes the same game lost its first ship at 20 s,
+and with the planner alone at 28 s (rows above). Cost: $1.15 for the study (at `xhigh` effort, one attempt cut off
+by the output limit; the default is now `high` with room for the whole answer), $0.07 for the planner. The other
+real-time games (Neon Lanes, Sky Stack, Blob Brigade) have not been measured with it yet.
 
 What the numbers say:
 
@@ -373,7 +417,7 @@ On Linux, `Xvfb` (optional) makes WebGL capture ~3.5× faster.
 ```bash
 ./run setup          # python env (playwright, numpy, pillow), chromium, key → .env; then doctor
 ./run doctor         # checks tools, key, model ids, decider
-npm test             # unit tests: gestures, EDL normalization, timing, reflex plans (node) + player tracker, game audio, asset work and input in game time (python)
+npm test             # unit tests: gestures, EDL normalization, timing, reflex plans, code study and autopilot (node) + player tracker, game audio, asset work, input in game time, state probe (python)
 ./run --playable games/samples/word-hunt.html --out highlight.mp4
 ./run batch games/samples games/generated --out-dir deliverables     # many playables, resumable
 ./run --playable game.html --session runs/<id> --redo cut            # re-cut without re-playing
@@ -385,7 +429,9 @@ Behind an HTTPS proxy `./run` sets `NODE_USE_ENV_PROXY=1`.
 
 Each session directory (`runs/<playable>-<hash>-<time>/`) holds: `highlight.mp4`, `raw.mp4`, `candidates/`,
 `trace.html`, `eval.json`, `friction.md/.json`, `game_model.json`, `moments.json`, `edl_*.json`, `session.json`,
-`plans.jsonl` (every planner turn: what it saw, its notes, its actions, the decider's answers), `actions.jsonl`
+`plans.jsonl` (every planner turn: what it saw, its notes, its actions, the decider's answers), `study.json` (the
+brief, probe, autopilot code and its rewrites), `study_source.txt` (exactly what the study read), `autopilot.jsonl`
+(every autopilot segment), `actions.jsonl`
 (every gesture, frame by frame), `observations.jsonl`, `ledger.jsonl` (every paid call), `trace.jsonl`, `obs/`.
 
 ## Repository
@@ -395,6 +441,9 @@ run                      one-command entry (node src/cli.ts)
 src/cli.ts               run / batch / export / report / doctor / setup
 src/durable/session.ts   the Pi Durable session task (phases, checkpoints, retries)
 src/agent/play.ts        the play loop (planner, decider, end card, stuck handling)
+src/agent/study.ts       code study: brief, state probe, autopilot; checks in the live page; rewrites; cache
+src/agent/source.ts      the study's reading material (scripts + HTML, data stripped, libraries noted, budget)
+src/agent/autopilot.ts   runs the autopilot: perceived state one reaction time late, humanized hand, incidents
 src/agent/humanize.ts    personas and motor model
 src/highlight/index.ts   signals + director moments
 src/highlight/cut.ts     EDL strategies, normalization, baselines
@@ -403,7 +452,7 @@ src/friction.ts          friction signals and report
 src/report/html.ts       trace.html
 src/llm.ts               OpenRouter chat (images/video → JSON) and Decisions API
 py/simbrowser/shim.js    virtual clock (asset work and input pinned to frames), sandbox, game audio (Web Audio rendered offline), introspection (injected)
-py/simbrowser/server.py  browser worker (Playwright, CDP touch, 30 fps capture)
+py/simbrowser/server.py  browser worker (Playwright, CDP touch, 30 fps capture, script listing, state probe)
 py/simbrowser/audio.py   game-audio mix (rendered Web Audio + <audio> elements)
 py/simbrowser/remix.py   rebuild a finished session's audio from a verified replay
 py/simbrowser/render.py  EDL → highlight with touch indicator

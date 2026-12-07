@@ -250,7 +250,7 @@ export async function studyGame(c: Ctx & { screenshot: string; listeners: string
 		res = await chatJson<GameBrief>({
 			model, reasoning: cfg.models.study_reasoning ?? cfg.models.planner_reasoning, system, ledger: c.ledger, phase: "play", kind: "study",
 			parts: [{ text: studyTask({ vw: c.vw, vh: c.vh, t: c.t, layout, listeners: c.listeners }) }, { image: c.screenshot }],
-			validate, maxAttempts: 5, maxTokens: 24_000, estimateUsd: 0.3, timeoutMs: 600_000,
+			validate, maxAttempts: 5, maxTokens: 64_000, estimateUsd: 0.4, timeoutMs: 600_000,
 		});
 	} catch (e) {
 		trace.emit("play", "warn", `code study failed (${errMsg(e).slice(0, 240)}); playing from the screen only`, undefined, { game_t: c.t });
@@ -362,7 +362,7 @@ ${AUTOPILOT_API}`;
 				} else json = (await w.probeRead()).latest?.j;
 				return tryAutopilot(x.autopilot, json, c.vw, c.vh);
 			},
-			maxAttempts: 3, maxTokens: 24_000, estimateUsd: 0.2, timeoutMs: 600_000,
+			maxAttempts: 3, maxTokens: 48_000, estimateUsd: 0.25, timeoutMs: 600_000,
 		});
 		if (r.value.probe) brief.probe = r.value.probe;
 		brief.autopilot = r.value.autopilot;

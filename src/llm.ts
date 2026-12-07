@@ -281,6 +281,7 @@ export async function chatJson<T>(args: ChatArgs<T>): Promise<ChatResult<T>> {
 			const problems = (await args.validate?.(v)) ?? [];
 			if (problems.length === 0) return { value: v, raw: text, ms: Date.now() - t0, usd, tokens_in: tin, tokens_out: tout, attempts: attempt };
 			lastErr = problems.join("; ");
+			log.info(`${args.kind} answer rejected (attempt ${attempt} of ${maxAttempts}): ${lastErr.slice(0, 300)}`);
 			chat.object(`Your JSON has problems:\n- ${problems.join("\n- ")}\nReturn the corrected full JSON object only.`);
 		} catch (e) {
 			lastErr = errMsg(e);

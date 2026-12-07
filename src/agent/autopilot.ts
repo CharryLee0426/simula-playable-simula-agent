@@ -154,7 +154,34 @@ export type AutopilotEnv = {
 	failModes: string[];
 	/** P(normal play is interrupted) for a full screenshot, from the decider; undefined when it is unavailable. */
 	glance?: (path: string) => Promise<number | undefined>;
+	/** A finger the controller kept on the screen when its segment ran out of time with the game still in play: the
+	 *  next segment carries on with it (a player holding the ship does not lift and re-press every 10 s). Anything
+	 *  else the agent does first calls releaseHand. */
+	hand?: Hand;
 };
+type Touch = { f0: number; t0: number; touches: ActionRecord["touches"]; why: string; moved: number };
+export type Hand = { finger: Pt; target: Pt | null; cont: Touch; latencyMs: number };
+
+const touchOp = (mouse: boolean, type: "start" | "move" | "end", p: Pt): Op => (mouse ? { op: "mouse", type: type === "start" ? "down" : type === "move" ? "move" : "up", x: p.x, y: p.y } : { op: "touch", type, x: p.x, y: p.y });
+
+/** Lift a finger the controller held down and log the whole touch as one action. Returns the frame after the lift. */
+async function lift(env: AutopilotEnv, finger: Pt, cont: Touch, turn: number, latencyMs: number): Promise<{ frame: number }> {
+	const r = await env.w.ops([touchOp(env.mouse, "end", finger), { op: "step", frames: 1 }]);
+	cont.touches.push({ f: r.frame - 1, x: finger.x, y: finger.y, phase: "end" });
+	const full: ActionRecord = { i: env.history.length, turn, kind: cont.moved > 12 ? "drag" : "hold", intent: `autopilot: ${cont.why || "steer"}`, t0: cont.t0, t1: r.now / 1000, f0: cont.f0, f1: r.frame, touches: cont.touches, slipped: false, reaction_ms: Math.round(latencyMs) };
+	env.history.push(full);
+	appendJsonl(env.actionsPath, full);
+	return { frame: r.frame };
+}
+
+/** Lift the finger the autopilot left down, if any (before the agent does anything else). True when one was lifted. */
+export async function releaseHand(env: AutopilotEnv, turn: number): Promise<boolean> {
+	const h = env.hand;
+	if (!h) return false;
+	env.hand = undefined;
+	await lift(env, h.finger, h.cont, turn, h.latencyMs);
+	return true;
+}
 
 /** One stretch of real-time play by the controller: until `durationMs` of game time is up or it hands back control.
  *  `stopOnIncident`: end at the first lost life or fail screen, so the controller can be rewritten before the next. */
@@ -184,6 +211,7 @@ export async function runAutopilot(env: AutopilotEnv, policy: Policy, durationMs
 	};
 	const hud0 = hudOf(latestF >= 0 ? JSON.parse(states.get(latestF)!) : null);
 	let prevHud = hud0, hud1 = hud0;
+	let sawMode = false, modeAtStart: unknown;
 	const counts: Record<string, number> = {};
 	const incidents: Incident[] = [];
 	const errors: string[] = [];
@@ -191,15 +219,17 @@ export async function runAutopilot(env: AutopilotEnv, policy: Policy, durationMs
 	let ended = "duration", actions = 0, errRun = 0, lastActF = frame;
 	let failSince: number | undefined;
 	let nextFreezeCheck = frame + 15, nextGlance = frame + 2 * fps;
-	// human pacing: a new gesture starts at least ~150 ms after the previous one ended
-	let lastEndF = -Infinity;
+	// human pacing: a new gesture starts at least ~150 ms after the previous one ended (also one made before this segment)
+	let lastEndF = env.history.filter((x) => x.kind !== "wait").at(-1)?.f1 ?? -Infinity;
 	let gapF = Math.round((150 + rng.next() * 90) / dt);
-	// the continuous finger ({touch}): where it is, where it is going, what it has done
-	let finger: Pt | null = null;
-	let target: Pt | null = null;
-	let cont: { f0: number; t0: number; touches: ActionRecord["touches"]; why: string; moved: number } | null = null;
+	// the continuous finger ({touch}): where it is, where it is going, what it has done; maybe still down from the last segment
+	const held = env.hand;
+	env.hand = undefined;
+	let finger: Pt | null = held?.finger ?? null;
+	let target: Pt | null = held?.target ?? null;
+	let cont: Touch | null = held?.cont ?? null;
 	const vmax = 0.2 * vw; // px per frame: a quick thumb, not a teleport
-	const op = (type: "start" | "move" | "end", p: Pt): Op => (env.mouse ? { op: "mouse", type: type === "start" ? "down" : type === "move" ? "move" : "up", x: p.x, y: p.y } : { op: "touch", type, x: p.x, y: p.y });
+	const op = (type: "start" | "move" | "end", p: Pt): Op => touchOp(env.mouse, type, p);
 	const record = (rec: Omit<ActionRecord, "i" | "turn">) => {
 		const full: ActionRecord = { i: env.history.length, turn, ...rec };
 		env.history.push(full);
@@ -209,9 +239,9 @@ export async function runAutopilot(env: AutopilotEnv, policy: Policy, durationMs
 	};
 	const release = async () => {
 		if (!finger || !cont) return;
-		const r = await w.ops([op("end", finger), { op: "step", frames: 1 }]);
-		cont.touches.push({ f: r.frame - 1, x: finger.x, y: finger.y, phase: "end" });
-		record({ kind: cont.moved > 12 ? "drag" : "hold", intent: `autopilot: ${cont.why || "steer"}`, t0: cont.t0, t1: r.now / 1000, f0: cont.f0, f1: r.frame, touches: cont.touches, slipped: false, reaction_ms: Math.round(latencyMs) });
+		const r = await lift(env, finger, cont, turn, latencyMs);
+		actions++;
+		lastActF = r.frame;
 		counts.steer = (counts.steer ?? 0) + 1;
 		finger = target = null;
 		cont = null;
@@ -233,6 +263,7 @@ export async function runAutopilot(env: AutopilotEnv, policy: Policy, durationMs
 		const before = at(seen[0] - 1);
 		// ---- what the game says happened (on the true, newest state)
 		const cur = hudOf(JSON.parse(latest[1]));
+		if (!sawMode) { sawMode = true; modeAtStart = cur.mode; }
 		for (const what of incidentsOf(prevHud, cur, env.failModes)) {
 			incidents.push({ f: latest[0], t: latest[0] / fps, what, window: recent.slice(-80) });
 		}
@@ -322,14 +353,17 @@ export async function runAutopilot(env: AutopilotEnv, policy: Policy, durationMs
 			if (p !== undefined && p > 0.85) { ended = "a screen check saw that normal play is interrupted"; break; }
 		}
 	}
-	await release();
+	// Out of time with the game still in the same mode: keep the finger down for the next segment.
+	const holding = ended === "duration" && !!finger && !!cont && sawMode && hud1.mode === modeAtStart;
+	if (holding) env.hand = { finger: finger!, target, cont: cont!, latencyMs };
+	else await release();
 	const t0 = startF / fps, t1 = frame / fps;
 	const hudNote = [
 		hud0.score !== undefined || hud1.score !== undefined ? `score ${hud0.score ?? "?"} → ${hud1.score ?? "?"}` : "",
 		hud0.lives !== undefined || hud1.lives !== undefined ? `lives ${hud0.lives ?? "?"} → ${hud1.lives ?? "?"}` : "",
 		hud1.mode ? `mode now "${hud1.mode}"` : "",
 	].filter(Boolean).join(", ");
-	const summary = `${(t1 - t0).toFixed(1)} s, ${actions} input${actions === 1 ? "" : "s"}${actions ? ` (${Object.entries(counts).map(([k, v]) => `${k}×${v}`).join(", ")})` : ""}${hudNote ? `, ${hudNote}` : ""}${incidents.length ? `, incidents: ${incidents.map((x) => `${x.what} at ${x.t.toFixed(1)} s`).join("; ")}` : ""}${errors.length ? `, ${errors.length} controller error${errors.length === 1 ? "" : "s"}` : ""}; ended: ${ended}`;
+	const summary = `${(t1 - t0).toFixed(1)} s, ${actions} input${actions === 1 ? "" : "s"}${actions ? ` (${Object.entries(counts).map(([k, v]) => `${k}×${v}`).join(", ")})` : ""}${hudNote ? `, ${hudNote}` : ""}${incidents.length ? `, incidents: ${incidents.map((x) => `${x.what} at ${x.t.toFixed(1)} s`).join("; ")}` : ""}${errors.length ? `, ${errors.length} controller error${errors.length === 1 ? "" : "s"}` : ""}${holding ? ", the finger is still down (steering)" : ""}; ended: ${ended}`;
 	const seg: Segment = { turn, t0, t1, latency_ms: Math.round(latencyMs), ended, actions, counts, incidents, errors, hud0, hud1, summary };
 	appendJsonl(join(env.dir, "autopilot.jsonl"), { ...seg, incidents: incidents.map((x) => ({ f: x.f, t: x.t, what: x.what })) });
 	return seg;

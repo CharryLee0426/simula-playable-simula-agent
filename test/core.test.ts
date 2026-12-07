@@ -65,6 +65,22 @@ test("normalize() never cuts inside a gesture", () => {
 	assert.ok(n.clips[0]!.start <= 9.5, `starts at ${n.clips[0]!.start}, inside the drag`);
 });
 
+test("normalize() may cut inside sustained steering, where the finger is calm", () => {
+	const ix = fakeIndex(60);
+	// a finger down from 5 s to 45 s: fast sweeps, except calm around 20.3 s
+	const touches = Array.from({ length: 1200 }, (_, k) => {
+		const f = 150 + k;
+		const calm = Math.abs(f / 30 - 20.3) < 0.15;
+		return { f, x: calm ? 180 : 180 + 100 * Math.sin(f / 4), y: 520, phase: k === 0 ? "start" : "move" };
+	});
+	const actions = [{ i: 0, turn: 1, kind: "drag", intent: "autopilot: steer", t0: 5, t1: 45, f0: 150, f1: 1350, touches, slipped: false, reaction_ms: 210 }];
+	const e: Edl = { id: "a", strategy: "", title: "", source: "director", clips: [{ start: 20, end: 28, speed: 1, role: "core_loop" }, { start: 33, end: 45, speed: 1, role: "climax" }] };
+	const n = normalize(e, ix, actions as any, { target: 20, maxSpeed: 1.5, fps: 30, includeEnd: false });
+	const first = n.clips.find((c) => c.role === "core_loop")!;
+	assert.ok(first.start > 19.5 && first.start < 20.6, `cut at ${first.start}, not snapped out to 5 s`);
+	assert.ok(Math.abs(first.start - 20.3) < 0.2, `cut at the calm moment, got ${first.start}`);
+});
+
 test("humanTiming() flags robotic input", () => {
 	const mk = (gaps: number[]) => { let t = 0; return gaps.map((g, i) => { t += g / 1000; const a = { i, turn: i, kind: "tap", intent: "", t0: t, t1: t + 0.1, f0: 0, f1: 0, touches: [], slipped: false, reaction_ms: g }; t += 0.1; return a; }); };
 	const human = humanTiming(mk([0, 420, 610, 380, 900, 350, 1200, 470]) as any);

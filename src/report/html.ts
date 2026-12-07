@@ -3,6 +3,7 @@
 import { existsSync } from "node:fs";
 import { join, relative } from "node:path";
 import type { ActionRecord, ObsRecord, SessionSummary } from "../agent/play.ts";
+import type { Study } from "../agent/study.ts";
 import type { CandidateEval } from "../eval/evaluate.ts";
 import { humanTiming } from "../eval/evaluate.ts";
 import type { FrictionItem, Signal } from "../friction.ts";
@@ -44,6 +45,20 @@ export function writeReport(): void {
 	const reflexes = readJsonl<{ turn: number; zone?: number[]; zone_used?: number[]; depth?: [number, number]; player?: number[]; template?: string; situations: { name: string; when: string; pickup?: boolean }[]; checks: number; fired: number; counts: Record<string, number>; ended: string; hits?: { t: number; confirmed: string; p_hit: number; delta: number; reason: string; depth: [number, number]; evidence?: string }[] }>(join(paths.dir, "reflexes.jsonl"));
 	const hitHtml = (h: NonNullable<(typeof reflexes)[number]["hits"]>[number]) =>
 		`<br>⚡ ${seek(h.t)} <b>hit</b> (${esc(h.confirmed)}, p=${h.p_hit})${h.evidence ? ` <img src="${esc(rel(h.evidence))}" height="40" style="vertical-align:middle" title="the screen right after the hit">` : ""} — ${esc(h.reason)}${h.delta ? ` → <b>zone ${h.delta > 0 ? "deeper" : "shallower"}</b> (${h.depth[0]} → ${h.depth[1]})` : ""}`;
+	const study = readJsonIf<Study>(join(paths.dir, "study.json"));
+	const autos = readJsonl<{ turn: number; t0: number; t1: number; summary: string; latency_ms: number }>(join(paths.dir, "autopilot.jsonl"));
+	const sb = study?.brief;
+	const studyHtml = sb ? `<h2>What the agent read in the game's code</h2><div class="card kv">
+<div>game</div><div><b>${esc(sb.title)}</b> · ${esc(sb.genre)}${study!.cached ? ' <span class="dim">(study reused from an earlier session)</span>' : ""} — ${esc(sb.summary)}</div>
+<div>controls</div><div>${esc(sb.controls)}</div><div>flow</div><div>${esc(sb.flow)}</div>
+<div>rules</div><div>${esc(sb.rules.join(" · "))}</div><div>hazards</div><div>${esc(sb.hazards.join(" · "))}</div><div>features</div><div>${esc(sb.features.join(" · "))}</div>
+<div>expert strategy</div><div>${esc(sb.strategy.join(" · "))}</div>
+<div>real-time</div><div>${sb.realtime ? "yes: played by the autopilot the study wrote" : "no: played turn by turn"}</div>
+<div>state probe</div><div>${sb.probe ? `<code>${esc(sb.probe.anchor.slice(0, 120))}</code>${study!.probe_check ? ` (line ${study!.probe_check.line})` : ""} → <code>${esc(sb.probe.expr.slice(0, 300))}${sb.probe.expr.length > 300 ? "…" : ""}</code>${sb.probe.fail_modes?.length ? `<br><small>fail modes: ${esc(sb.probe.fail_modes.join(", "))}</small>` : ""}` : "none"}</div>
+${study!.verify ? `<div>screen mapping</div><div>${study!.verify.ok ? "checked on a screenshot: the probe's marks sit on their objects" : `corrected: ${esc(study!.verify.problem ?? "")}`}${study!.verify.marks_image ? ` <img src="${esc(rel(study!.verify.marks_image))}" height="120" style="vertical-align:middle">` : ""}</div>` : ""}
+<div>autopilot</div><div>${sb.autopilot ? `${esc(sb.autopilot.covers ?? "")} <details><summary class="dim">code (latest)</summary><pre style="white-space:pre-wrap;font-size:11px">${esc(sb.autopilot.code)}</pre></details>` : "none"}</div>
+${study!.revisions.length ? `<div>rewrites</div><div>${study!.revisions.map((r) => `${seek(r.t)} after <i>${esc(r.trigger)}</i>: ${r.ok ? esc(r.diagnosis) : `<span class="err">failed: ${esc(r.error ?? "")}</span>`}`).join("<br>")}</div>` : ""}
+<div>source read</div><div class="dim"><small>${Math.round(study!.source.chars / 1000)}k chars · ${esc(study!.source.scripts.map((x) => `${x.label}${x.note ? ` (${x.note})` : ""}`).join(" · "))}</small></div></div>` : "";
 	const edls: Record<string, Edl> = {};
 	for (const c of ev?.candidates ?? []) { const e = readJsonIf<Edl>(paths.edl(c.id)); if (e) edls[c.id] = e; }
 	const best = ev ? edls[ev.best] : undefined;
@@ -68,7 +83,7 @@ export function writeReport(): void {
 		const acts = actions.filter((a) => a.turn === p.turn);
 		return `<tr><td>${seek(p.t)}<br><small>turn ${p.turn}</small></td><td>${o ? `<img src="${esc(rel(o.marks_path ?? o.path))}" width="96" loading="lazy">` : ""}</td>
 <td><b>${esc(p.plan.phase)}</b>${p.decider?.phase ? `<br><small>decider: ${esc(p.decider.phase)} ${((p.decider.phase_p ?? 0) * 100).toFixed(0)}%</small>` : ""}${p.decider?.clarity !== undefined ? `<br><small>clarity ${(p.decider.clarity * 100).toFixed(0)}%</small>` : ""}${p.decider?.effect !== undefined ? `<br><small>last input worked: ${(p.decider.effect * 100).toFixed(0)}%</small>` : ""}</td>
-<td><small><b>sees:</b> ${esc(p.plan.screen)}<br><b>progress:</b> ${esc(p.plan.progress)}${p.error ? `<br><span class="err">planner error: ${esc(p.error.slice(0, 200))}</span>` : ""}${reflexes.filter((r) => r.turn === p.turn).map((r) => `<br><b>reflex policy</b>${r.zone ? ` (zone ${esc(r.zone.join(","))})` : ""}${r.player ? ` · following the player from [${esc(r.player.join(","))}]${r.template ? ` <img src="${esc(rel(r.template))}" height="24" style="vertical-align:middle">` : ""}` : ""}: ${r.situations.map((x) => `<i>${esc(x.name)}</i>${x.pickup ? " (pickup)" : ""} — ${esc(x.when)}`).join("; ")}${r.depth && r.depth[0] ? `<br><span class="dim">zone depth learned so far: ${r.depth[0] > 0 ? "+" : ""}${r.depth[0]}/1000 beyond the drawn far edge${r.zone_used ? ` (watching ${esc(r.zone_used.join(","))})` : ""}</span>` : ""}<br>→ ${r.checks} checks, fired ${r.fired}${r.fired ? ` (${esc(Object.entries(r.counts).map(([k, v]) => `${k}×${v}`).join(", "))})` : ""}, ended by ${esc(r.ended)}${(r.hits ?? []).map(hitHtml).join("")}`).join("")}</small></td>
+<td><small><b>sees:</b> ${esc(p.plan.screen)}<br><b>progress:</b> ${esc(p.plan.progress)}${p.error ? `<br><span class="err">planner error: ${esc(p.error.slice(0, 200))}</span>` : ""}${reflexes.filter((r) => r.turn === p.turn).map((r) => `<br><b>reflex policy</b>${r.zone ? ` (zone ${esc(r.zone.join(","))})` : ""}${r.player ? ` · following the player from [${esc(r.player.join(","))}]${r.template ? ` <img src="${esc(rel(r.template))}" height="24" style="vertical-align:middle">` : ""}` : ""}: ${r.situations.map((x) => `<i>${esc(x.name)}</i>${x.pickup ? " (pickup)" : ""} — ${esc(x.when)}`).join("; ")}${r.depth && r.depth[0] ? `<br><span class="dim">zone depth learned so far: ${r.depth[0] > 0 ? "+" : ""}${r.depth[0]}/1000 beyond the drawn far edge${r.zone_used ? ` (watching ${esc(r.zone_used.join(","))})` : ""}</span>` : ""}<br>→ ${r.checks} checks, fired ${r.fired}${r.fired ? ` (${esc(Object.entries(r.counts).map(([k, v]) => `${k}×${v}`).join(", "))})` : ""}, ended by ${esc(r.ended)}${(r.hits ?? []).map(hitHtml).join("")}`).join("")}${autos.filter((x) => x.turn === p.turn).map((x) => `<br><b>autopilot</b> ${seek(x.t0)}–${fmt(x.t1)} <span class="dim">(perceives ${x.latency_ms} ms late)</span>: ${esc(x.summary)}`).join("")}</small></td>
 <td><small>${acts.map((a) => `${seek(a.t0)} <b>${esc(a.kind)}</b>${a.target_label ? ` “${esc(a.target_label.slice(0, 50))}”` : ""} ${esc(a.intent)}${a.reaction_ms ? ` <span class="dim">(+${Math.round(a.reaction_ms)} ms)</span>` : ""}${a.slipped ? " <i>slipped</i>" : ""}${a.evidence ? ` <img src="${esc(rel(a.evidence))}" height="40" style="vertical-align:middle" title="the frame this reflex reacted to">` : ""}`).join("<br>")}</small></td>
 <td><small class="dim">${esc(p.plan.notes)}</small></td><td class="num"><small>${(p.ms / 1000).toFixed(1)}s<br>$${(p.usd ?? 0).toFixed(4)}</small></td></tr>`;
 	}).join("");
@@ -108,6 +123,7 @@ ${ev?.separation !== null && ev?.separation !== undefined ? `<span>vs naive base
 <div>persona</div><div>${esc(session?.persona)} · input via ${esc(session?.input_mode)} · GL ${esc(session?.gl)}</div></div>
 <h2>Chosen cut (EDL)</h2><div class="card">${edlTable}</div></div></div>
 
+${studyHtml}
 <h2>Candidates and evaluation</h2>
 <div class="dim"><small>final = gate × (0.55 × judge J + 0.45 × heuristics H). Baselines (base_*) are naive cuts scored the same way: they show the score separates a real edit from a lazy one.${ev?.pairwise ? ` Pairwise between the top two: ${esc(ev.pairwise.a)} vs ${esc(ev.pairwise.b)} → ${esc(ev.pairwise.winner)}.` : ""}${ev?.vs_baseline ? ` Head to head vs ${esc(ev.vs_baseline.baseline)}: the chosen cut wins ${ev.vs_baseline.chosen_wins}/${ev.vs_baseline.of}.` : ""}</small></div>
 <table><tr><th>cut</th><th>video</th><th>score</th><th>gate</th><th>H</th><th>J</th><th>judge</th></tr>${candRows}</table>

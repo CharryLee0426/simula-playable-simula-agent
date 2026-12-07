@@ -95,7 +95,7 @@ A placeholder or invalid key can appear in the doctor as only a `decider` failur
 
 ### 6. Report and offer a smoke test
 
-Tell the user what was installed and that setup passed. Then offer one real run, which takes about 5 to 10 minutes and costs about $0.30. Run it only if they agree, and run it in the background because it outlasts most tool timeouts:
+Tell the user what was installed and that setup passed. Then offer one real run, which takes about 5 to 10 minutes and costs about $0.30 to $1 (the first run of a playable includes its code study). Run it only if they agree, and run it in the background because it outlasts most tool timeouts:
 
 ```bash
 export PATH="/opt/homebrew/opt/ffmpeg-full/bin:/usr/local/opt/ffmpeg-full/bin:$PATH"
@@ -112,14 +112,14 @@ Start each command with the `export PATH` line from step 1.
 # One game
 ./run --playable games/samples/word-hunt.html --out runs/one/highlight.mp4 --set browser.display=headless
 
-# All games (about $7.50 and, one at a time, about 2 to 3 hours)
+# All games (about $7.50 plus the code studies on their first run and, one at a time, about 2 to 3 hours)
 ./run batch games/samples games/generated games/holdout --out-dir runs/all/deliverables --set browser.display=headless
 
 # Redo a finished session from a later phase without replaying the game
 ./run --playable games/samples/word-hunt.html --session runs/<session-id> --redo index
 ```
 
-- Games usually cost $0.30 to $0.70 each. The default cap is $2 per game, and every paid call is recorded in the session's `ledger.jsonl`.
+- Games usually cost $0.30 to $0.70 each, plus a one-time code study the first time a playable is seen (the agent reads the game's source before playing; about $0.40 to $1.20 with Claude Sonnet). The study is cached in `cache/study/` and reused by later sessions of the same playable and model; `--set play.study=false` turns it off. The default cap is $3 per game, and every paid call is recorded in the session's `ledger.jsonl`.
 - Before a batch, confirm the cost with the user and test one game first.
 - `--set browser.display=headless` stops Chrome windows from opening on the user's screen. It applies when a session is created; resumed sessions keep their stored config.
 - To run batches in parallel, give each process its own game list and its own `--state batch-<name>.json`, with the same `--out-dir`.

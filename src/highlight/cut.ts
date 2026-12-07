@@ -60,6 +60,24 @@ function edlProblems(e: Edl, ix: IndexResult, includeEnd: boolean, maxSpeed: num
 	return p;
 }
 
+/** Gestures longer than this are sustained steering (a finger that stays down for seconds): a cut may fall inside one. */
+export const SUSTAINED_S = 1.5;
+
+/** Inside a sustained gesture, the moment near `t` (±0.5 s) when the finger moves least: a cut there does not land
+ *  in the middle of a quick movement. */
+export function calmPoint(g: ActionRecord, t: number, fps: number): number {
+	const ts = g.touches.filter((p) => p.phase === "move" || p.phase === "start");
+	let best = t, bestV = Infinity;
+	for (let i = 1; i < ts.length; i++) {
+		const a = ts[i - 1]!, b = ts[i]!;
+		const tb = b.f / fps;
+		if (Math.abs(tb - t) > 0.5) continue;
+		const v = Math.hypot(b.x - a.x, b.y - a.y) / Math.max(1, b.f - a.f) + Math.abs(tb - t) * 0.5; // prefer close to t
+		if (v < bestV) { bestV = v; best = tb; }
+	}
+	return best;
+}
+
 /** Make an EDL exact: inside the playable footage, no mid-gesture cuts, no overlaps, exactly `target` seconds. */
 export function normalize(e: Edl, ix: IndexResult, actions: ActionRecord[], opts: { target: number; maxSpeed: number; fps: number; includeEnd: boolean }): Edl {
 	const fixes: string[] = [];
@@ -80,10 +98,12 @@ export function normalize(e: Edl, ix: IndexResult, actions: ActionRecord[], opts
 		const s0 = c.start, e0 = c.end;
 		c.start = Math.max(lo, Math.min(hi - 0.5, c.start));
 		c.end = Math.min(hi, Math.max(c.start + 0.8, c.end));
-		// snap out of gestures: start just before the finger lands, end just after it lifts
+		// snap out of gestures: start just before the finger lands, end just after it lifts. A sustained gesture (a
+		// finger steering for seconds) is cut inside instead, where the finger is calm.
 		for (const g of gestures) {
-			if (c.start > g.t0 && c.start < g.t1) c.start = Math.max(lo, g.t0 - 0.12);
-			if (c.end > g.t0 && c.end < g.t1) c.end = Math.min(hi, g.t1 + 0.18);
+			const sustained = g.t1 - g.t0 > SUSTAINED_S;
+			if (c.start > g.t0 && c.start < g.t1) c.start = sustained ? Math.max(lo, calmPoint(g, c.start, opts.fps)) : Math.max(lo, g.t0 - 0.12);
+			if (c.end > g.t0 && c.end < g.t1) c.end = sustained ? Math.min(hi, calmPoint(g, c.end, opts.fps)) : Math.min(hi, g.t1 + 0.18);
 		}
 		if (Math.abs(s0 - c.start) > 0.05 || Math.abs(e0 - c.end) > 0.05) fixes.push(`clip ${s0.toFixed(1)}-${e0.toFixed(1)} → ${c.start.toFixed(2)}-${c.end.toFixed(2)} (bounds/gesture snap)`);
 	}
@@ -217,15 +237,18 @@ export async function writeEdls(ix: IndexResult): Promise<Edl[]> {
 	const strategies = STRATEGIES.slice(0, Math.max(1, Math.min(3, H.candidates)));
 	const binsText = ix.bins.filter((_, i) => i % 2 === 0).map((b) => `${b.t.toFixed(0).padStart(3)}s ${b.phase ?? "?"} exc=${b.excitement?.toFixed(1) ?? "-"} motion=${(b.motion * 100).toFixed(1)} audio=${b.audio_db.toFixed(0)}dB touches=${b.touches}`).join("\n");
 	const momentsText = ix.moments.map((m) => `${m.start.toFixed(1)}-${m.end.toFixed(1)}s [${m.kind}${m.feature ? `: ${m.feature}` : ""}] intensity ${m.intensity}: ${m.label}`).join("\n");
-	const gestures = actions.filter((a) => a.kind !== "wait").map((a) => `${a.t0.toFixed(1)}-${a.t1.toFixed(1)} ${a.kind}`).join(", ");
+	const moves = actions.filter((a) => a.kind !== "wait");
+	const gestures = moves.filter((a) => a.t1 - a.t0 <= SUSTAINED_S).map((a) => `${a.t0.toFixed(1)}-${a.t1.toFixed(1)} ${a.kind}`).join(", ");
+	const steering = moves.filter((a) => a.t1 - a.t0 > SUSTAINED_S).map((a) => `${a.t0.toFixed(1)}-${a.t1.toFixed(1)}`).join(", ");
 	const text = [
 		`Game: ${JSON.stringify(ix.game)}`,
 		`Recording: ${ix.duration.toFixed(1)} s. Playable footage starts at ${ix.playable_from.toFixed(1)} s.${ix.end_card_t !== undefined ? ` End card from ${ix.end_card_t.toFixed(1)} s to the end.` : " No end card."} ${ix.has_audio ? "Has game audio." : "No audio."}`,
 		`Logged moments:\n${momentsText}`,
 		`Signals per second (phase, excitement 0-4, motion, audio, touches):\n${binsText}`,
-		`Finger gestures (do not cut inside these): ${gestures}`,
+		`Finger gestures (do not cut inside these): ${gestures || "(none)"}`,
+		steering ? `The finger stays down and steers during ${steering} s: cutting inside those stretches is fine.` : "",
 		`Write ${strategies.length} EDLs, one per strategy:\n${strategies.map((s) => `- id "${s.id}" (${s.name}): ${s.brief}`).join("\n")}`,
-	].join("\n\n");
+	].filter(Boolean).join("\n\n");
 	let edls: Edl[] = [];
 	try {
 		const r = await chatJson<{ edls: Edl[] }>({

@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { chatJson, choice, decide, score } from "../llm.ts";
 import { sc } from "../runtime.ts";
 import type { ActionRecord, ObsRecord, SessionSummary } from "../agent/play.ts";
+import { briefText, type Study } from "../agent/study.ts";
 import { readJson, readJsonIf, readJsonl, run, Semaphore, writeJson } from "../util/core.ts";
 
 export type Bin = { t: number; motion: number; audio_db: number; touches: number; luma: number; phase?: string; excitement?: number; frame?: string };
@@ -127,13 +128,16 @@ export async function buildIndex(): Promise<IndexResult> {
 	}
 	const log = actions.filter((a) => a.kind !== "wait").map((a) => `t=${a.t0.toFixed(1)}-${a.t1.toFixed(1)}s ${a.kind}${a.target_label ? ` "${a.target_label}"` : ""}: ${a.intent}`).join("\n");
 	const plans = readJsonl<{ t: number; plan: { screen: string; phase: string } }>(paths.plans).map((p) => `t=${p.t.toFixed(1)}s [${p.plan.phase}] ${p.plan.screen}`).join("\n");
+	const study = readJsonIf<Study>(join(paths.dir, "study.json"));
+	const studyNote = study ? briefText(study.brief).slice(0, 3000) : "";
 	const text = [
 		`Session: "${session.title}", ${duration.toFixed(1)} s of game time, recorded at ${fps} fps.`,
 		`The playable is on screen from about t=${playableFrom.toFixed(1)}s.${endCardT !== undefined ? ` An end card appears around t=${endCardT.toFixed(1)}s.` : " No end card was detected."}`,
 		`The player's notes at the end: ${session.notes || "(none)"}`,
+		studyNote ? `What the game's code says (the player studied its source before playing; exact, but it describes the whole game, not only what this session reached):\n${studyNote}` : "",
 		`What the player saw at each decision (its own words):\n${plans}`,
 		`Player actions (game time):\n${log || "(none)"}`,
-	].join("\n\n");
+	].filter(Boolean).join("\n\n");
 	let game: GameModel = { title: session.title, genre: "unknown", objective: "", controls: "", core_loop: "", features: [], progression: "", end_card: endCardT !== undefined, tone: "", hook_idea: "" };
 	let moments: Moment[] = [];
 	try {
