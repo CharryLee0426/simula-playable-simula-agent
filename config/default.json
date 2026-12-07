@@ -1,6 +1,6 @@
 {
   "_doc": "Defaults for a session. Override in config/local.json (gitignored), with --set key=value, or with the CLI flags. README lists every field.",
-  "budget_usd": 2.0,
+  "budget_usd": 3.0,
   "models": {
     "planner": "google/gemini-4-hydrogen",
     "planner_reasoning": "low",
@@ -24,7 +24,11 @@
     "end_card_hold_s": 2.5,
     "tap_cta_at_end": true,
     "persona": "casual_competent",
-    "stuck_after": 3
+    "stuck_after": 3,
+    "study": true,
+    "study_max_chars": 240000,
+    "study_cache": true,
+    "autopilot_revisions": 4
   },
   "highlight": {
     "duration_s": 20,

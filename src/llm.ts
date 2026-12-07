@@ -53,7 +53,8 @@ type ChatArgs<T> = {
 	phase: string;
 	kind: CostKind;
 	reasoning?: Reasoning;
-	validate?: (v: T) => string[];
+	/** Problems with an answer, sent back to the model to fix. May be async (e.g. trying the answer out in the browser). */
+	validate?: (v: T) => string[] | Promise<string[]>;
 	maxAttempts?: number;
 	maxTokens?: number;
 	temperature?: number;
@@ -277,7 +278,7 @@ export async function chatJson<T>(args: ChatArgs<T>): Promise<ChatResult<T>> {
 		}
 		try {
 			const v = (value ?? extractJson(text)) as T;
-			const problems = args.validate?.(v) ?? [];
+			const problems = (await args.validate?.(v)) ?? [];
 			if (problems.length === 0) return { value: v, raw: text, ms: Date.now() - t0, usd, tokens_in: tin, tokens_out: tout, attempts: attempt };
 			lastErr = problems.join("; ");
 			chat.object(`Your JSON has problems:\n- ${problems.join("\n- ")}\nReturn the corrected full JSON object only.`);

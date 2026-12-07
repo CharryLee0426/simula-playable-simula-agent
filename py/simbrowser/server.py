@@ -115,6 +115,11 @@ class Worker:
         self.shot_ms: list[float] = []
         self.input_sent = {"touch": 0, "mouse": 0}  # events sent that Chrome hands to the page: a step waits until it has them
         self.pointer_at: tuple[float, float] | None = None  # where the last touch/mouse event left the pointer
+        self.dbg_on = False  # the Debugger domain (code study and the state probe) is enabled lazily
+        self.scripts_meta: dict[str, dict] = {}
+        self.script_src: dict[str, str | None] = {}
+        self.probe_bp: str | None = None
+        self.dbg_pauses = 0
 
     # ------------------------------------------------------------------ lifecycle
     async def open(self, p: dict) -> dict:
@@ -475,6 +480,169 @@ class Worker:
 
     async def eval(self, p: dict) -> dict:
         return {"value": await self.page.evaluate(p["expr"])}
+
+    # ------------------------------------------------------------------ code study: the page's scripts and a state probe
+    # The agent reads the game's code before it plays (src/agent/study.ts). The scripts come from the Debugger domain,
+    # so whatever way a playable packs its code (inline, blob: modules, eval), what is listed is what actually ran. The
+    # probe is a conditional breakpoint at a statement the study chose ("anchor"): its condition evaluates the study's
+    # expression in that scope — closure variables included, the game's source untouched — stores the JSON in a ring
+    # buffer in the page and returns false, so the page never pauses. It runs inside the frame the shim steps.
+
+    async def _debugger(self):
+        if self.dbg_on:
+            return
+
+        def parsed(e):
+            aux = e.get("executionContextAuxData") or {}
+            if aux.get("isDefault") is False:  # isolated worlds (Playwright's utility world), not the page's code
+                return
+            self.scripts_meta[e["scriptId"]] = e
+
+        async def resume():
+            try:
+                await self.cdp.send("Debugger.resume")
+            except Exception:
+                pass
+
+        def paused(e):  # a `debugger;` statement in the game, or anything else that pauses: never stop the page
+            self.dbg_pauses += 1
+            asyncio.ensure_future(resume())
+
+        self.cdp.on("Debugger.scriptParsed", parsed)
+        self.cdp.on("Debugger.paused", paused)
+        await self.cdp.send("Debugger.enable", {"maxScriptsCacheSize": 200_000_000})
+        await asyncio.sleep(0.1)  # the scriptParsed events of scripts that already ran
+        self.dbg_on = True
+
+    @staticmethod
+    def _harness_script(src: str, url: str = "") -> bool:
+        """The shim, Playwright's helpers, and the snippets this worker evaluates (`__sim.step(...)` and the like)."""
+        head = src[:400]
+        if "window.__SIM_CFG = " in head or "__playwright" in src[:20000] or ("var __commonJS" in head and "const module = {};" in head):
+            return True
+        return not url and len(src) < 1500 and ("__sim" in src or "utilityScript" in src or "globalThis.__simProbe" in src or src.lstrip().startswith(("() =>", "(max) =>", "(since) =>", "async (u) =>", "([a, n]) =>")))
+
+    async def _source(self, sid: str) -> str | None:
+        if sid not in self.script_src:
+            try:
+                self.script_src[sid] = (await self.cdp.send("Debugger.getScriptSource", {"scriptId": sid}))["scriptSource"]
+            except Exception:
+                self.script_src[sid] = None  # collected since it was parsed
+        return self.script_src[sid]
+
+    async def scripts(self, p: dict) -> dict:
+        """Every script of the page's own world that is still alive, in load order (not the shim or Playwright's)."""
+        await self._debugger()
+        out = []
+        for sid, m in self.scripts_meta.items():
+            src = await self._source(sid)
+            if not src or self._harness_script(src, m.get("url") or ""):
+                continue
+            e = {"id": sid, "url": m.get("url") or "", "length": len(src), "start_line": m.get("startLine", 0)}
+            if p.get("sources", True):
+                e["source"] = src
+            out.append(e)
+        return {"scripts": out}
+
+    async def probe_set(self, p: dict) -> dict:
+        """Install the state probe: a conditional breakpoint at the unique occurrence of `anchor` in the page's scripts
+        that evaluates `expr` there every time it runs. Replaces the previous probe."""
+        await self._debugger()
+        anchor, expr = str(p["anchor"]), str(p["expr"])
+        if len(anchor) < 4:
+            raise ValueError("anchor is too short to be unique")
+        hits = []
+        for sid in list(self.scripts_meta):
+            src = await self._source(sid)
+            if not src or self._harness_script(src, self.scripts_meta[sid].get("url") or ""):
+                continue
+            i = src.find(anchor)
+            while i >= 0 and len(hits) < 50:
+                hits.append((sid, i))
+                i = src.find(anchor, i + 1)
+        if not hits:
+            raise ValueError("anchor not found in any script the page ran: copy it exactly from the source (whitespace included)")
+        nth = p.get("nth")
+        if len(hits) > 1 and nth is None:
+            raise ValueError(f"anchor occurs {len(hits)} times: extend it with surrounding code until it is unique")
+        sid, i = hits[int(nth or 0)]
+        src = self.script_src[sid] or ""
+        meta = self.scripts_meta[sid]
+        line = src.count("\n", 0, i)
+        col = i - (src.rfind("\n", 0, i) + 1)
+        loc = {"scriptId": sid, "lineNumber": meta.get("startLine", 0) + line, "columnNumber": (meta.get("startColumn", 0) if line == 0 else 0) + col}
+        if self.probe_bp:
+            try:
+                await self.cdp.send("Debugger.removeBreakpoint", {"breakpointId": self.probe_bp})
+            except Exception:
+                pass
+            self.probe_bp = None
+        max_chars = int(p.get("max_chars", 12000))
+        await self.page.evaluate("""(max) => {
+            const log = (globalThis.__simProbeLog = []);
+            const keep = (rec) => { globalThis.__simProbe = rec; log.push(rec); if (log.length > 400) log.splice(0, log.length - 300); };
+            globalThis.__simProbePut = (f, v) => {
+                let j;
+                try { j = JSON.stringify(v); } catch (e) { return keep({ f, err: "the value is not JSON-serializable: " + String(e && e.message || e).slice(0, 200) }); }
+                if (j === undefined) return keep({ f, err: "the expression returned undefined" });
+                if (j.length > max) return keep({ f, err: "the value is too large (" + j.length + " chars of JSON, at most " + max + "): keep only what a player needs" });
+                keep({ f, j });
+            };
+            globalThis.__simProbeErr = (f, e) => keep({ f, err: String(e && e.message || e).slice(0, 300) });
+            globalThis.__simProbe = null;
+        }""", max_chars)
+        cond = f"try {{ __simProbePut(__sim.frame, ({expr}\n)); }} catch (__simE) {{ __simProbeErr(__sim.frame, __simE); }} false"
+        r = await self.cdp.send("Debugger.setBreakpoint", {"location": loc, "condition": cond})
+        self.probe_bp = r["breakpointId"]
+        act = r.get("actualLocation") or loc
+        a_line = act["lineNumber"] - meta.get("startLine", 0)
+        lines = src.split("\n")
+        text = lines[a_line] if 0 <= a_line < len(lines) else ""
+        c0 = max(0, act["columnNumber"] - (meta.get("startColumn", 0) if a_line == 0 else 0) - 60)
+        return {"ok": True, "matches": len(hits), "url": meta.get("url") or "", "line": a_line + 1, "context": text[c0:c0 + 200]}
+
+    async def probe_read(self, p: dict) -> dict:
+        """The probe's latest record {f, j | err} and, with `since_f`, every record from that game frame on."""
+        since = p.get("since_f")
+        return await self.page.evaluate("""(since) => {
+            const latest = globalThis.__simProbe || null;
+            const log = since === null || since === undefined ? [] : (globalThis.__simProbeLog || []).filter((r) => r.f >= since);
+            return { latest, log, frame: __sim.frame };
+        }""", since)
+
+    async def probe_clear(self, p: dict) -> dict:
+        if self.probe_bp:
+            try:
+                await self.cdp.send("Debugger.removeBreakpoint", {"breakpointId": self.probe_bp})
+            except Exception:
+                pass
+            self.probe_bp = None
+        return {"ok": True, "pauses": self.dbg_pauses}
+
+    async def marks_image(self, p: dict) -> dict:
+        """The current screen with labelled crosshairs at `marks` [{label, at: [y, x] (0-1000)}]: the study checks that
+        the positions its probe computes sit on the things they name."""
+        from PIL import ImageDraw
+        rgb = await self._grab_rgb()
+        im = Image.fromarray(rgb).resize((540, int(540 * rgb.shape[0] / rgb.shape[1])), Image.BILINEAR)
+        d = ImageDraw.Draw(im, "RGBA")
+        W, H = im.size
+        for i, m in enumerate((p.get("marks") or [])[:12]):
+            try:
+                y, x = float(m["at"][0]) / 1000 * H, float(m["at"][1]) / 1000 * W
+            except Exception:
+                continue
+            col = [(255, 0, 200, 255), (0, 230, 255, 255), (255, 230, 0, 255), (60, 255, 60, 255)][i % 4]
+            d.line([x - 14, y, x + 14, y], fill=col, width=3)
+            d.line([x, y - 14, x, y + 14], fill=col, width=3)
+            d.ellipse([x - 5, y - 5, x + 5, y + 5], outline=(0, 0, 0, 255), width=2)
+            label = f"{i + 1}:{str(m.get('label', ''))[:18]}"
+            tx, ty = min(W - 8 * len(label) - 4, x + 8), max(0, y - 20)
+            d.rectangle([tx - 2, ty - 1, tx + 7 * len(label) + 4, ty + 13], fill=(0, 0, 0, 170))
+            d.text((tx, ty), label, fill=col)
+        path = self.run_dir / "obs" / f"marks_{int(time.time() * 1000) % 10_000_000}.jpg"
+        im.save(path, quality=85)
+        return {"path": str(path)}
 
     # ------------------------------------------------------------------ audio
     async def export_audio(self) -> dict:

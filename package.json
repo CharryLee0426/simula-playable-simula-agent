@@ -17,7 +17,7 @@
     "batch": "node src/cli.ts batch",
     "report": "node src/cli.ts report",
     "typecheck": "tsc --noEmit -p .",
-    "test": "node --test test/*.test.ts && cd py && .venv/bin/python -m unittest tests.test_track tests.test_impacts tests.test_audio tests.test_assets -v"
+    "test": "node --test test/*.test.ts && cd py && .venv/bin/python -m unittest tests.test_track tests.test_impacts tests.test_audio tests.test_assets tests.test_probe -v"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.17.0",

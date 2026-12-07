@@ -8,6 +8,8 @@ export type TraceType =
 	| "boot"
 	| "observe"
 	| "plan"
+	| "study"
+	| "autopilot"
 	| "act"
 	| "decide"
 	| "stuck"

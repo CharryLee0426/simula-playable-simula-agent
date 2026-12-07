@@ -21,6 +21,8 @@ export type PageSummary = {
 };
 export type Observation = { path: string; marks_path?: string; n: number; change: number; changed_frac: number; luma: number; summary: PageSummary; dom?: DomCandidate[] };
 export type StepResult = { now: number; frame: number; recorded: number };
+/** One evaluation of the state probe: at game frame `f`, the JSON it returned (`j`) or the error it threw (`err`). */
+export type ProbeRecord = { f: number; j?: string; err?: string };
 export type Op = { op: "step"; frames: number; capture?: boolean } | { op: "touch"; type: "start" | "move" | "end" | "cancel"; x?: number; y?: number } | { op: "mouse"; type: "down" | "move" | "up"; x: number; y: number } | { op: "key"; key: string };
 
 export class BrowserWorker {
@@ -89,6 +91,25 @@ export class BrowserWorker {
 	/** Quick screenshot for frame-by-frame checks; `zone` = [y0, x0, y1, x1] (0-1000) crops to an attention window. */
 	peek(width = 360, zone?: [number, number, number, number]) {
 		return this.call<{ path: string; frame: number }>("peek", { width, ...(zone ? { zone } : {}) }, 60_000);
+	}
+	/** Every script the page ran (its own world, still alive, in load order), with sources: what the code study reads. */
+	scripts() {
+		return this.call<{ scripts: { id: string; url: string; length: number; source: string }[] }>("scripts", { sources: true }, 300_000);
+	}
+	/** The state probe: `expr` evaluated at the unique occurrence of `anchor` in the page's code, every time it runs. */
+	probeSet(anchor: string, expr: string, maxChars = 12000) {
+		return this.call<{ ok: boolean; matches: number; url: string; line: number; context: string }>("probe_set", { anchor, expr, max_chars: maxChars }, 120_000);
+	}
+	/** The probe's latest record and, with `sinceF`, every record from that game frame on ({f, j} or {f, err}). */
+	probeRead(sinceF?: number) {
+		return this.call<{ latest: ProbeRecord | null; log: ProbeRecord[]; frame: number }>("probe_read", sinceF === undefined ? {} : { since_f: sinceF });
+	}
+	probeClear() {
+		return this.call<{ ok: boolean; pauses: number }>("probe_clear", {});
+	}
+	/** The current screen with labelled crosshairs at `marks` (0-1000 [y, x]). */
+	marksImage(marks: { label: string; at: [number, number] }[]) {
+		return this.call<{ path: string }>("marks_image", { marks });
 	}
 	async close(): Promise<any> {
 		if (this.exited) return {};

@@ -2,7 +2,7 @@
 // callers degrade (fewer planner calls, heuristic EDL, frame-based judging) instead of failing the session.
 import { appendJsonl, readJsonl } from "./util/core.ts";
 
-export type CostKind = "planner" | "decider" | "director" | "judge" | "friction";
+export type CostKind = "planner" | "study" | "decider" | "director" | "judge" | "friction";
 export type CostEntry = {
 	ts: string;
 	phase: string;

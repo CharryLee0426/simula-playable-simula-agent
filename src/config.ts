@@ -17,7 +17,8 @@ export function keysFor(cfg: Config): { anthropic: boolean; openrouter: boolean 
 }
 export type Config = {
 	budget_usd: number;
-	models: { planner: string; planner_reasoning: Reasoning; director: string; director_reasoning: Reasoning; judge: string; judge_reasoning?: Reasoning; friction_reasoning?: Reasoning; decider: string };
+	/** study_reasoning: effort for the code study (default: planner_reasoning); the study uses the planner model. */
+	models: { planner: string; planner_reasoning: Reasoning; study_reasoning?: Reasoning; director: string; director_reasoning: Reasoning; judge: string; judge_reasoning?: Reasoning; friction_reasoning?: Reasoning; decider: string };
 	browser: { viewport: [number, number]; dpr: number; fps: number; display: "auto" | "headless" | "headed" | "xvfb"; seed: number; epoch?: number };
 	play: {
 		max_game_s: number;
@@ -41,6 +42,14 @@ export type Config = {
 		reflex_threshold?: number;
 		/** Learn the reflex zone's depth from hits: deeper when a hazard was seen too late, shallower when too early (default on). */
 		reflex_learn_depth?: boolean;
+		/** Read the game's code before playing: a brief for the planner, a state probe, and an autopilot for real-time play (default on). */
+		study?: boolean;
+		/** Characters of source the study reads at most (default 240000); the most game-specific code is kept. */
+		study_max_chars?: number;
+		/** Reuse (and keep improving) the study of the same playable from earlier sessions, in cache/study/ (default on). */
+		study_cache?: boolean;
+		/** How many times the study may rewrite the autopilot after it fails in play (default 4). */
+		autopilot_revisions?: number;
 		stuck_after: number;
 	};
 	highlight: { duration_s: number; max_source_s: number; max_speed: number; candidates: number; width: number; height: number; touch_overlay: boolean; include_end_card: boolean };

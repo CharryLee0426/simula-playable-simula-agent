@@ -10,14 +10,16 @@ import { join, resolve } from "node:path";
 import { BrowserWorker, type DomCandidate, type Observation, type Op } from "../browser/worker.ts";
 import { BudgetExceeded } from "../ledger.ts";
 import { chatJson, choice, decide, noul, type Answer } from "../llm.ts";
-import { sc } from "../runtime.ts";
+import { loadState, sc } from "../runtime.ts";
 import { ROOT } from "../config.ts";
 import { appendJsonl, errMsg, Rng, run, writeJson } from "../util/core.ts";
 import { Humanizer, PERSONAS, type Gesture, type Performed, type Pt } from "./humanize.ts";
 import { applyDepth, depthLesson, depthStep, type CheckLog, type Fire } from "./zone.ts";
+import { compilePolicy, runAutopilot, type AutopilotEnv, type Policy } from "./autopilot.ts";
+import { briefText, reviseAutopilot, saveStudyCache, studyGame, type Study } from "./study.ts";
 
 export type PlanAction = {
-	type: "tap" | "drag" | "hold" | "swipe" | "wait" | "tap_when" | "react";
+	type: "tap" | "drag" | "hold" | "swipe" | "wait" | "tap_when" | "react" | "autopilot";
 	/** react: a reflex policy for fast real-time play — situations watched every ~0.1 s, each with the gesture to fire. */
 	situations?: Situation[];
 	cooldown_ms?: number;
@@ -56,6 +58,8 @@ export type SessionSummary = {
 	end_card_at?: number; cta_tapped: boolean; ended_by: string; input_mode: "touch" | "mouse"; persona: string; gl: string | null;
 	listeners: Record<string, number>; events: unknown[]; audio: unknown; perf: unknown; title: string; frame_size: [number, number];
 	notes: string; stuck_events: number;
+	/** the code study: what it found and how the autopilot it wrote did */
+	study?: { ok: boolean; cached?: boolean; title?: string; genre?: string; realtime?: boolean; probe?: boolean; autopilot?: boolean; autopilot_runs: number; autopilot_s: number; revisions: number };
 };
 
 const PHASES = ["loading", "title", "tutorial", "gameplay", "reward", "level_end", "fail", "end_card", "other"];
@@ -67,9 +71,15 @@ const REFLEX_GESTURE = `- {"type":"react","duration_ms":N,"player":[y,x],"zone":
   A "do" gesture with "relative_to_player": true moves with the player (e.g. a drag that starts on the ship).
   "situations": 2-5, mutually exclusive, each describing what is visible INSIDE the zone (what, which lane/side relative to the player) with a "do" gesture (tap|swipe|drag|hold). Cover every hazard type you have seen or the tutorial mentioned (e.g. a barrier you must jump, a block you must dodge), plus pickups if worth it (mark those "pickup": true). "none" is added automatically. If something new appears the policy hands control back to you early.
   Give react as the only action of its turn. Keep policies short (2000-3500 ms) while you are still learning the game, longer once it is familiar. The zone's depth is tuned automatically from hits (deeper when a hazard was seen too late, shallower when reactions came too early), so keep drawing it the same way; when a hit was a wrong reaction, fix the situations instead.`;
-/** The planner prompt: reflex policies on by default (play.reflex_actions), the timing gesture only when play.timing_actions is on. */
-const systemPrompt = (timing: boolean, reflex: boolean) =>
-	SYSTEM.replace("Give 1-4 actions per turn", `${reflex ? `${REFLEX_GESTURE}\n` : ""}${timing ? `${TIMING_GESTURE}\n` : ""}Give 1-4 actions per turn`);
+const AUTOPILOT_GESTURE = `- {"type":"autopilot","duration_ms":N,"intent":"..."} hands real-time play to the expert controller written from the game's code: it reads the game's true state every frame and reacts with human reaction time, far faster and more precise than turn-by-turn play. Use it for every stretch of real-time gameplay (dodging, running, steering, catching, timing taps) once play is running. Do menus, tutorial steps that ask for one specific input, popups, upgrade or reward choices, retry/revive and the end card yourself. It plays for duration_ms (2000-20000) or until it hands control back (menu, popup, level end, game over, something it does not handle); then you get a report of what happened. Give it as the only action of its turn.`;
+/** The planner prompt. With a code study: what the code says about the game, and the autopilot instead of reflexes when
+ *  the study wrote one. Otherwise reflex policies (play.reflex_actions, on by default) and the timing gesture only when
+ *  play.timing_actions is on. */
+const systemPrompt = (timing: boolean, reflex: boolean, study?: { text: string; autopilot: boolean }) => {
+	const gestures = study?.autopilot ? `${AUTOPILOT_GESTURE}\n` : `${reflex ? `${REFLEX_GESTURE}\n` : ""}${timing ? `${TIMING_GESTURE}\n` : ""}`;
+	const base = SYSTEM.replace("Give 1-4 actions per turn", `${gestures}Give 1-4 actions per turn`);
+	return study ? `${base}\n\nWHAT YOU KNOW FROM READING THIS GAME'S CODE (exact; trust it over guesses from the screenshot):\n${study.text}\nEvery turn you also get the game's true state, read from its code.` : base;
+};
 const SYSTEM = `You are playing a mobile HTML5 game (a "playable ad") on a phone, like a real person who has never seen it before, so that a gameplay video can be recorded. The game is paused while you think. You see one screenshot per turn.
 
 What a good session looks like:
@@ -112,7 +122,7 @@ function domList(dom: DomCandidate[], vw: number, vh: number): string {
 	return dom.map((c, i) => `${i + 1}) ${c.tag}${c.label ? ` "${c.label}"` : ""} at [${Math.round(((c.y + c.h / 2) / vh) * 1000)}, ${Math.round(((c.x + c.w / 2) / vw) * 1000)}] size ${Math.round(c.w)}x${Math.round(c.h)}px`).join("\n");
 }
 
-export function validatePlan(p: Plan, domCount: number): string[] {
+export function validatePlan(p: Plan, domCount: number, opts: { autopilot?: boolean } = {}): string[] {
 	const e: string[] = [];
 	if (!p || typeof p !== "object") return ["answer must be a JSON object"];
 	if (!PHASES.includes(p.phase)) e.push(`phase must be one of ${PHASES.join("|")}`);
@@ -122,12 +132,21 @@ export function validatePlan(p: Plan, domCount: number): string[] {
 	const pt = (v: unknown) => Array.isArray(v) && v.length === 2 && v.every((n) => typeof n === "number" && n >= 0 && n <= 1000);
 	p.actions.forEach((a, i) => validateAction(a, `action ${i + 1} (${a?.type})`, domCount, e, true));
 	if (p.actions.some((a) => a?.type === "react") && p.actions.length > 1) e.push("react must be the only action of its turn");
+	if (p.actions.some((a) => a?.type === "autopilot")) {
+		if (!opts.autopilot) e.push("there is no autopilot for this game: play turn by turn");
+		else if (p.actions.length > 1) e.push("autopilot must be the only action of its turn");
+	}
 	return e;
 }
 
 function validateAction(a: PlanAction, k: string, domCount: number, e: string[], top: boolean): void {
 		const pt = (v: unknown) => Array.isArray(v) && v.length === 2 && v.every((n) => typeof n === "number" && n >= 0 && n <= 1000);
-		if (!a || !["tap", "drag", "hold", "swipe", "wait", "tap_when", "react"].includes(a.type)) return void e.push(`${k}: type must be tap|drag|hold|swipe|wait|tap_when|react`);
+		if (!a || !["tap", "drag", "hold", "swipe", "wait", "tap_when", "react", "autopilot"].includes(a.type)) return void e.push(`${k}: type must be tap|drag|hold|swipe|wait|tap_when|react|autopilot`);
+		if (a.type === "autopilot") {
+			if (!top) return void e.push(`${k}: a situation's "do" must be tap|swipe|drag|hold`);
+			if (a.duration_ms !== undefined && (typeof a.duration_ms !== "number" || a.duration_ms < 1000 || a.duration_ms > 20000)) e.push(`${k}: autopilot "duration_ms" must be 1000-20000`);
+			return;
+		}
 		if (a.type === "react") {
 			if (!top) return void e.push(`${k}: a situation's "do" must be tap|swipe|drag|hold`);
 			if (typeof a.duration_ms !== "number" || a.duration_ms < 500 || a.duration_ms > 8000) e.push(`${k}: react needs "duration_ms" 500-8000`);
@@ -189,7 +208,7 @@ function toGesture(a: PlanAction, dom: DomCandidate[], vw: number, vh: number): 
 		const dir = { up: [0, -d], down: [0, d], left: [-d, 0], right: [d, 0] }[a.direction ?? "up"]!;
 		return { g: { kind: "swipe", points: [p0, { x: p0.x + dir[0]!, y: p0.y + dir[1]! }] }, label: tgt?.label };
 	}
-	return { g: { kind: a.type === "tap_when" || a.type === "react" ? "tap" : a.type, points: [p0], durationMs: a.duration_ms, target: tgt ? { x: tgt.x, y: tgt.y, w: tgt.w, h: tgt.h } : undefined }, label: tgt?.label };
+	return { g: { kind: a.type === "tap_when" || a.type === "react" || a.type === "autopilot" ? "tap" : a.type, points: [p0], durationMs: a.duration_ms, target: tgt ? { x: tgt.x, y: tgt.y, w: tgt.w, h: tgt.h } : undefined }, label: tgt?.label };
 }
 
 /** The calibration baseline's policy: uniform random taps and drags anywhere on screen. */
@@ -485,11 +504,54 @@ export async function playSession(playable: string): Promise<SessionSummary> {
 		const inputMode: "touch" | "mouse" = !keys.some((k) => /^(touch|pointer)/.test(k)) && keys.some((k) => /^mouse/.test(k)) ? "mouse" : "touch";
 		trace.emit("play", "boot", `ready at t=${tNow(obs).toFixed(1)}s · input ${inputMode} · listeners: ${describeListeners(L)}`, { listeners: L, dom: obs.dom?.length ?? 0 }, { game_t: tNow(obs) });
 
+		// ---------------------------------------------------------------- read the game's code before playing it
+		// (the game is frozen meanwhile; trying the probe out runs it for a few frames, invisible on video)
+		const sha = loadState(paths)?.playable_sha;
+		const studyCtx = { w, cfg, ledger, trace, dir: paths.dir, vw, vh };
+		let study: Study | null = null;
+		let studySystem = "";
+		let policy: Policy | null = null;
+		let revisionsLeft = cfg.play.autopilot_revisions ?? 4;
+		let autopilotRuns = 0, autopilotS = 0;
+		const policySeed = (cfg.browser.seed * 7919 + 17) >>> 0;
+		if (!robot && cfg.play.study !== false) {
+			const st = await studyGame({ ...studyCtx, screenshot: obs.path, listeners: describeListeners(L), t: tNow(obs), sha }).catch((e) => {
+				trace.emit("play", "warn", `code study failed: ${errMsg(e).slice(0, 240)}`, undefined, { game_t: tNow(obs) });
+				return null;
+			});
+			if (st) {
+				study = st.study;
+				studySystem = st.system;
+				if (study.brief.autopilot && study.brief.probe) {
+					try { policy = compilePolicy(study.brief.autopilot.code, policySeed); } catch (e) { trace.emit("play", "warn", `autopilot does not compile: ${errMsg(e)}`); }
+				}
+			}
+			obs = await w.observe({ width: vw, dom: true });
+		}
+		const apEnv: AutopilotEnv = {
+			w, hz, rng: new Rng(`${cfg.browser.seed}|autopilot`), fps, vw, vh, mouse: inputMode === "mouse", dir: paths.dir, history, actionsPath: paths.actions,
+			failModes: study?.brief.probe?.fail_modes ?? [],
+			glance: async (path) => {
+				const g = await decide({ model: cfg.models.decider, ledger, phase: "play", state: ["Current screen of a fast real-time mobile game (portrait phone):", { image: path }],
+					questions: { interrupted: { type: "noul", instructions: "Normal play is interrupted: a crash, game over, popup, menu, level-complete or end screen is showing." } } });
+				return noul(g?.answers.interrupted);
+			},
+		};
+		/** The game's true state for the planner (without the marks, which are for checking the probe). */
+		const stateForPlanner = async (): Promise<string> => {
+			if (!study?.brief.probe) return "";
+			const pr = await w.probeRead().catch(() => null);
+			if (!pr?.latest) return "";
+			if (pr.latest.err) return `(the probe failed: ${pr.latest.err})`;
+			try { const v = JSON.parse(pr.latest.j!); delete v.marks; return JSON.stringify(v).slice(0, 1500); } catch { return ""; }
+		};
+
 		// ---------------------------------------------------------------- the loop
 		let prevObs: Observation | undefined;
 		let lastIntents = "";
 		let noEffectStreak = 0;
 		let lastReflex = "";
+		let lastAuto = "";
 		for (let turn = 1; ; turn++) {
 			const t = tNow(obs);
 			if (t >= cfg.play.max_game_s) { endedBy = "time_limit"; break; }
@@ -497,6 +559,7 @@ export async function playSession(playable: string): Promise<SessionSummary> {
 			const dom = obs.dom ?? [];
 			const recent = history.slice(-6).map((a) => `- t=${a.t0.toFixed(1)}s ${a.kind}${a.target_label ? ` "${a.target_label}"` : ""}: ${a.intent}${a.slipped ? " (finger slipped)" : ""}`).join("\n");
 			const events = obs.summary.events.filter((e) => e.kind !== "network").slice(-5).map((e) => `${e.kind}${e.type ? ` ${e.type}` : ""}${e.via ? ` via ${e.via}` : ""} at t=${(e.t / 1000).toFixed(1)}s`);
+			const gameState = await stateForPlanner();
 			const text = [
 				`Turn ${turn}. Game time ${t.toFixed(1)}s (the session ends at ${cfg.play.max_game_s}s). Planner turns left: ${cfg.play.max_planner_calls - plannerCalls}.`,
 				`The game ${describeListeners(obs.summary.listeners)}.`,
@@ -506,17 +569,19 @@ export async function playSession(playable: string): Promise<SessionSummary> {
 				noEffectStreak >= cfg.play.stuck_after ? `WARNING: your last ${noEffectStreak} turns had no visible effect. Do something different: another location, another gesture type (drag instead of tap, or the reverse), or look for a button/hint you missed.` : "",
 				events.length ? `Signals from the game: ${events.join("; ")}.` : "",
 				lastReflex ? `Your last reflex policy: ${lastReflex}.` : "",
+				lastAuto ? `The autopilot just played: ${lastAuto}.` : "",
+				gameState ? `Game state read from the game's code right now: ${gameState}` : "",
 				dom.length ? `Numbered interactive elements (HTML):\n${domList(dom, vw, vh)}` : "",
 			].filter(Boolean).join("\n\n");
-			lastReflex = ""; // reported once, on the turn right after the policy ran
+			lastReflex = lastAuto = ""; // reported once, on the turn right after the policy ran
 
 			// Planner (VLM) and decider checks run concurrently on the same frozen frame.
 			let plan: Plan;
 			let planMs = 0, planUsd = 0, planErr: string | undefined;
 			const [dec, planRes] = robot ? [null, { value: randomPlan(rng), ms: 0, usd: 0 }] : await Promise.all([
 				deciderObs(obs, prevObs, lastIntents).catch(() => null),
-				chatJson<Plan>({ model: cfg.models.planner, reasoning: cfg.models.planner_reasoning, system: systemPrompt(!!cfg.play.timing_actions, cfg.play.reflex_actions !== false), ledger, phase: "play", kind: "planner",
-					parts: [{ text }, { image: obs.marks_path ?? obs.path }], validate: (p) => validatePlan(p, dom.length), maxTokens: 4000, estimateUsd: 0.015 })
+				chatJson<Plan>({ model: cfg.models.planner, reasoning: cfg.models.planner_reasoning, system: systemPrompt(!!cfg.play.timing_actions, cfg.play.reflex_actions !== false, study ? { text: briefText(study.brief), autopilot: !!policy } : undefined), ledger, phase: "play", kind: "planner",
+					parts: [{ text }, { image: obs.marks_path ?? obs.path }], validate: (p) => validatePlan(p, dom.length, { autopilot: !!policy }), maxTokens: 4000, estimateUsd: 0.015 })
 					.then((r) => r, (e) => e as Error),
 			]);
 			if (!robot) plannerCalls++;
@@ -569,6 +634,35 @@ export async function playSession(playable: string): Promise<SessionSummary> {
 			const intents: string[] = [];
 			for (let k = 0; k < plan.actions.length; k++) {
 				const a = plan.actions[k]!;
+				if (a.type === "autopilot") {
+					if (!policy || !study) { intents.push("autopilot: not available"); continue; }
+					const { ms: latency } = hz.reflexMs();
+					const seg = await runAutopilot(apEnv, policy, a.duration_ms ?? 10_000, turn, latency, { stopOnIncident: revisionsLeft > 0 });
+					actionsDone += seg.actions;
+					autopilotRuns++;
+					autopilotS += seg.t1 - seg.t0;
+					trace.emit("play", "autopilot", `autopilot (${(seg.t1 - seg.t0).toFixed(1)} s): ${seg.summary}`, { ...seg, incidents: seg.incidents.map((x) => ({ t: x.t, what: x.what })) }, { game_t: seg.t0 });
+					let note = seg.summary;
+					// It failed (a life lost, a fail screen, an error): the study gets the states that led there and
+					// rewrites the controller while the game is frozen.
+					if ((seg.incidents.length || /^(autopilot error|probe )/.test(seg.ended)) && revisionsLeft > 0) {
+						revisionsLeft--;
+						const shot = join(paths.dir, "obs", `autopilot_fail_${study.revisions.length + 1}.jpg`);
+						try { copyFileSync((await w.peek(vw)).path, shot); } catch { /* best-effort */ }
+						const rv = await reviseAutopilot({ ...studyCtx, study, system: studySystem, seg, screenshot: shot, t: seg.t1 });
+						if (rv.ok) {
+							try {
+								policy = compilePolicy(study.brief.autopilot!.code, policySeed);
+								apEnv.failModes = study.brief.probe?.fail_modes ?? [];
+								note += `. The autopilot was rewritten after this: ${rv.diagnosis.slice(0, 220)}`;
+							} catch (e) { note += `. A rewrite of the autopilot failed to compile (${errMsg(e).slice(0, 120)})`; }
+						}
+						trace.emit("play", "study", rv.ok ? `autopilot rewritten after "${seg.incidents[0]?.what ?? seg.ended}": ${rv.diagnosis.slice(0, 300)}` : `rewriting the autopilot failed: ${rv.diagnosis.slice(0, 200)}`, { revision: study.revisions.at(-1) }, { game_t: seg.t1 });
+					}
+					lastAuto = note;
+					intents.push(`autopilot (${seg.summary})`);
+					continue;
+				}
 				if (a.type === "react") {
 					const rr = await runReflex(a, turn, dom, inputMode);
 					actionsDone += rr.fired;
@@ -615,7 +709,7 @@ export async function playSession(playable: string): Promise<SessionSummary> {
 			lastIntents = intents.join("; ");
 			// ------------------------------------------------------------ watch
 			const watch = robot ? 200 : Math.min(2500, Math.max(300, Number(plan.watch_ms) || 800));
-			if (!plan.actions.some((a) => a.type === "react")) await w.step(hz.framesFor(watch)); // a reflex policy already watched
+			if (!plan.actions.some((a) => a.type === "react" || a.type === "autopilot")) await w.step(hz.framesFor(watch)); // a reflex policy or the autopilot already watched
 			prevObs = obs;
 			obs = await w.observe({ width: vw, dom: true });
 		}
@@ -637,7 +731,10 @@ export async function playSession(playable: string): Promise<SessionSummary> {
 			end_card_at: endCardAt, cta_tapped: ctaTapped, ended_by: endedBy, input_mode: inputMode, persona: persona.name, gl: opened.gl,
 			listeners: closed.summary?.listeners ?? L, events: closed.events ?? [], audio, perf: closed.perf, title: opened.summary.title,
 			frame_size: opened.frame_size, notes, stuck_events: stuckEvents,
+			study: study ? { ok: true, cached: study.cached, title: study.brief.title, genre: study.brief.genre, realtime: study.brief.realtime, probe: !!study.brief.probe, autopilot: !!study.brief.autopilot, autopilot_runs: autopilotRuns, autopilot_s: Math.round(autopilotS * 10) / 10, revisions: study.revisions.filter((r) => r.ok).length }
+				: cfg.play.study !== false && !robot ? { ok: false, autopilot_runs: 0, autopilot_s: 0, revisions: 0 } : undefined,
 		};
+		if (study) { writeJson(join(paths.dir, "study.json"), study); saveStudyCache(study, sha, cfg); }
 		writeJson(paths.session, summary);
 		return summary;
 	} catch (e) {
